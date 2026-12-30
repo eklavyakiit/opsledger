@@ -1,6 +1,41 @@
+# Environment & Secrets
 .env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Databases & WAL/Journal files (catches root AND subfolders)
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+
+# Python & Virtual Environments
 .venv/
+venv/
 __pycache__/
-*.pyc
-data/*.db
+*.py[cod]
+*$py.class
 .pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Logs & Eval Outputs (prevents accidentally committing sensitive prompts/traces)
+*.log
+logs/
+evals/outputs/
+evals/*.json
+
+# Local Vector Stores / Knowledge Base Caches (if added later)
+qdrant_storage/
+chroma_db/
+*.faiss
+
+# OS & IDE files
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store
