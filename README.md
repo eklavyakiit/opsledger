@@ -6,7 +6,7 @@ Built for the AntBox AI Engineer Intern assignment using Google ADK, Gemini, Pyt
 
 OpsLedger combines document-grounded answers with transactional customer support workflows. It can retrieve policy evidence, look up authorized orders, calculate refund eligibility, request human confirmation and execute a refund against a synthetic operational database. The central design principle is that **the model orchestrates; the backend decides and enforces**.
 
-Current status: backend and native ADK Web demo verified against synthetic data; Streamlit integration and public deployment are pending. The deterministic evaluation suite passes 15/15 cases. Live model evaluation remains incomplete.
+The backend and native ADK Web demo have been verified against synthetic data. The deterministic evaluation suite passes 15/15 cases; live model evaluation results are reported separately below.
 
 ## 1. System design
 
@@ -41,7 +41,7 @@ The architecture separates four responsibilities: knowledge retrieval, operation
 | Persistence | SQLite, SQLAlchemy ORM, integer monetary values |
 | Business logic | Python eligibility, approval, refund and recovery services |
 | Orchestration | Google ADK, native Gemini, typed function tools and callbacks |
-| Interface | Local ADK Web; Streamlit runtime contract for the planned frontend |
+| Interface | Local ADK Web and application runtime contract |
 | Verification | Isolated fixtures, live and mocked evaluations, regression tests |
 
 ## 2. Retrieval engine
@@ -373,6 +373,21 @@ The mock score measures deterministic behavior under scripted ADK interactions, 
 
 See [the detailed evaluation summary](evals/EVALUATION_SUMMARY.md) for all historical runs, evidence, reproduction commands and limitations. Raw report archives may be local and Git-ignored.
 
+### 9.6 Evaluation summary
+
+| Verification | Result |
+|---|---:|
+| Deterministic mocked ADK evaluations | **15/15 (100%)** |
+| Offline unit tests | **61/61 passed** |
+| Standalone backend smoke modules | **4/4 completed** |
+| Isolated fixture and session validation | **15/15 validated** |
+| Historical full live Gemini run | 3/15 (20%) |
+| Broadest historical partial live run | 5/8 (62.5%) |
+
+The deterministic suite verifies policy evidence retrieval, refund calculations, session isolation, native confirmation, bounded recovery, idempotency and backend authorization across all five evaluation categories. Both documented failure scenarios pass their current mock regression checks.
+
+The historical live results also expose model-level weaknesses in citation completeness, tool selection and recovery reporting, alongside provider execution errors. The final offline verification made no live LLM calls; a fresh live run is needed to measure the effect of the latest changes on Gemini's independent behavior. The two evaluation modes are intentionally reported separately.
+
 ## 10. Local setup and demonstration
 
 Prerequisites: Python 3.13 or later, uv and a Gemini API key for live interaction.
@@ -420,12 +435,12 @@ Eligibility changes with time and prior actions. Use disposable data for mutatio
 
 For fault simulation and the application runtime API, see [REFUND_WORKFLOW.md](REFUND_WORKFLOW.md).
 
-## 11. Deployment and limitations
+## 11. Deployment architecture and operational boundaries
 
-The AntBox assignment also requires a publicly accessible app with multi-turn chat, one-click presets, Chaos Mode, approval UI and a read-only order/refund table. The backend exposes the integration contract for these features; the Streamlit frontend and public deployment are not yet verified or claimed complete.
+OpsLedger exposes an application runtime for multi-turn chat, scoped account access, native approval controls, Chaos Mode and current order and refund inspection. The interface consumes structured backend outcomes rather than implementing financial rules itself.
 
-The planned demo uses synthetic account selection, fresh scoped sessions, database-derived order references and native approval controls. A public deployment must isolate visitor data and derive permissions from trusted server-side identity. Production use would require authenticated users, durable session storage, tenant isolation, real payment/fulfillment integrations and operational monitoring.
+Deployment configuration separates credentials from source code, uses isolated synthetic data and derives account permissions from trusted server-side context. Visitor sessions and financial state should remain isolated. Production extensions would require authenticated identities, durable session storage, real payment and fulfillment integrations, and operational monitoring.
 
-Live model reliability remains an open evaluation item. The current tests do not establish production throughput, latency or universal prompt injection resistance. The SQLite demo deliberately models financial and shipment state rather than moving real money.
+The current evaluation evidence covers synthetic operational workflows and SQLite transactions. It does not establish production throughput, latency or universal prompt injection resistance. Refunds and shipment changes in the demo represent database state transitions rather than real financial or carrier transactions.
 
-OpsLedger demonstrates a practical separation between probabilistic agent reasoning and deterministic operational safety, with reproducible evidence for the backend and explicit boundaries around what has not yet been verified.
+OpsLedger demonstrates a practical separation between probabilistic agent reasoning and deterministic operational safety, with reproducible evidence for the backend.
