@@ -26,6 +26,16 @@ STOPWORDS = {
     "this", "that", "with", "by", "from", "customer"
 }
 
+REGIONAL_TERMS = {"regional", "jurisdiction", "jurisdictions", "region"}
+REGIONAL_PAIRS = (
+    {"local", "law"}, {"local", "laws"}, {"consumer", "protection"},
+    {"shipping", "region"}, {"statutory", "rights"},
+)
+
+
+def is_regional_topic(words):
+    return bool(words & REGIONAL_TERMS) or any(pair <= words for pair in REGIONAL_PAIRS)
+
 
 def tokenize(text):
     """
@@ -45,6 +55,8 @@ def expand_query(query):
         if word in SYNONYMS:
             for synonym in SYNONYMS[word]:
                 expanded.update(tokenize(synonym))
+    if is_regional_topic(set(words)):
+        expanded.update(("regional", "verification", "precedence", "protection", "unclear"))
 
     return expanded
 
@@ -127,6 +139,7 @@ def retrieve_policy(query, top_k=5):
 
     # Show both clauses of a known overlap even when only one matches keywords.
     required = set()
+    regional = is_regional_topic(set(tokenize(query)))
     if query_terms & {"window", "enterprise", "tier"} and query_terms & {"refund", "return", "enterprise"}:
         required.update({
             ("return_policy.md", "Section 1: Return Window"),
@@ -146,7 +159,8 @@ def retrieve_policy(query, top_k=5):
     for section in sections:
         score = score_section(query, query_terms, section)
 
-        if score > 0 or (section["document"], section["section"]) in required:
+        direct_regional = regional and section["document"] == "regional_exceptions.md"
+        if score > 0 or direct_regional or (section["document"], section["section"]) in required:
             results.append({
                 **section,
                 "score": score,
@@ -157,11 +171,12 @@ def retrieve_policy(query, top_k=5):
             })
 
     results.sort(
-        key=lambda item: ((item["document"], item["section"]) in required, item["score"]),
+        key=lambda item: (regional and item["document"] == "regional_exceptions.md",
+                          (item["document"], item["section"]) in required, item["score"]),
         reverse=True
     )
 
-    return results[:max(top_k, len(required))]
+    return results[:max(top_k, len(required), 3 if regional else 0)]
 
 
 if __name__ == "__main__":

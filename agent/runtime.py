@@ -16,10 +16,11 @@ from sqlalchemy import inspect, select
 
 from .agent import root_agent
 from .guardrails import MAX_MODELS, MAX_SECONDS, actor_scope, chaos_enabled
-from .refund_tool import CONFIRMATION_NAME
+from .refund_tool import CONFIRMATION_NAME, current_refund_confirmation
 from .tools import filter_order_notes
 from backend.eligibility import check_refund_eligibility
 from backend.read_access import authorized_read
+from backend.money import configured_money, display_amounts
 from database.db import SessionLocal
 from database.demo import DEMO_NOTES, DEMO_SCENARIOS, demo_accounts
 from database.models import ChaosOperation, DemoReplacementShipment, Refund, RefundOperation
@@ -97,7 +98,8 @@ class OpsLedgerRuntime:
         await self.session(actor_id, session_id)
         with authorized_read(self._accounts(accounts), account_id=account_id) as (db, _):
             return jsonable_encoder([
-                {**order, "eligibility": check_refund_eligibility(order["order_id"], session=db).model_dump(mode="json")}
+                {**order, "money": configured_money(), "display_amount": display_amounts(order, "amount").get("amount"),
+                 "eligibility": check_refund_eligibility(order["order_id"], session=db).model_dump(mode="json")}
                 for order in get_order_history(account_id, session=db)
             ])
 
@@ -114,6 +116,7 @@ class OpsLedgerRuntime:
             refunds = get_refund_details(order_id, session=db).get("refunds", [])
             for refund in refunds:
                 refund.pop("idempotency_key", None)
+                refund["display_amount"] = display_amounts(refund, "amount").get("amount")
             decision = check_refund_eligibility(order_id, session=db)
             scenario = next((name for name, value in DEMO_SCENARIOS.items() if value == order_id), None)
             chaos = None
@@ -136,6 +139,8 @@ class OpsLedgerRuntime:
                     }
             return jsonable_encoder({
                 "order": order, "refunds": refunds, "eligibility": decision.model_dump(mode="json"),
+                "money": configured_money(),
+                "display_amount": display_amounts(order, "amount").get("amount"),
                 "demo_scenario": (
                     scenario or ("seeded_injection" if order_id in DEMO_NOTES else None)
                 ) if self.synthetic_accounts else None,
@@ -171,12 +176,8 @@ class OpsLedgerRuntime:
         session = await self.session(actor_id, session_id)
         if type(approved) is not bool or not confirmation_id:
             raise ValueError("A valid confirmation ID and decision are required")
-        if not any(
-            call.id == confirmation_id and call.name == CONFIRMATION_NAME
-            and call.id in (event.long_running_tool_ids or ())
-            for event in session.events if event.author == root_agent.name
-            for call in event.get_function_calls()
-        ):
+        current = current_refund_confirmation(session, root_agent.name)
+        if current is None or current[0] != confirmation_id:
             logger.warning("security_event=confirmation_access_blocked category=outside_session")
             raise ValueError("Confirmation is unavailable for this session")
         content = types.Content(role="user", parts=[types.Part(

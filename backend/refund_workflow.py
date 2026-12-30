@@ -17,6 +17,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from backend.approval_service import create_pending_approval
 from backend.chaos import FIXED_CHAOS, attach_chaos, chaos_checkpoint
 from backend.eligibility import check_refund_eligibility, requires_shipment_review
+from backend.money import money_metadata
 from backend.refund_service import execute_refund_operation
 from database.db import SessionLocal
 from database.models import Approval, AuditLog, Order, RefundOperation
@@ -154,15 +155,19 @@ def prepare(request: RefundRequest, confirmed: bool | None, simulation: str = ""
                         "citations": decision.citations}
 
             approval_result = create_pending_approval(db, decision)
-            display_amount = format(Decimal(decision.refund_amount).scaleb(-request.scale), "f")
+            money = money_metadata(request.currency, request.scale)
+            display_amount = format(Decimal(decision.refund_amount).scaleb(-money["scale"]), "f")
             details = {
                 "order_id": order.order_id,
                 "product": order.product_name,
                 "order_status": order.status,
                 "refund_amount": display_amount,
-                "currency": request.currency,
+                "currency": money["currency"],
+                "money": money,
+                "refund_amount_units": decision.refund_amount,
+                "restocking_fee_units": decision.restocking_fee,
                 "reason": decision.reason,
-                "restocking_fee": format(Decimal(decision.restocking_fee).scaleb(-request.scale), "f"),
+                "restocking_fee": format(Decimal(decision.restocking_fee).scaleb(-money["scale"]), "f"),
                 "citations": decision.citations,
                 "consequence": "Approval authorizes one refund if backend checks still pass.",
                 "expires_at": approval_result.expires_at,
@@ -292,6 +297,7 @@ async def run_workflow(
                 raise LostResponse()
             break
         except PartialShipmentTimeout:
+            refund_committed = None
             try:
                 prior = await asyncio.to_thread(
                     execute_refund_operation, *arguments, **scope, reconcile_only=True,
@@ -299,11 +305,24 @@ async def run_workflow(
                 if prior.success:
                     result = prior
                     break
+                if prior.status == "not_committed":
+                    refund_committed = False
             except SQLAlchemyError:
                 pass
+            commit_message = ("No refund was committed." if refund_committed is False
+                              else "Whether a refund was committed could not be verified.")
             return {
-                **outcome(request, "escalated", "Replacement shipment cancelled. Refund timed out and requires manual review."),
+                **outcome(request, "escalated",
+                          "The synthetic replacement shipment was cancelled. The original shipment is unchanged. "
+                          f"The refund operation timed out. {commit_message} Manual review is required."),
                 **failure,
+                "reconciliation": {
+                    "replacement_shipment_status": failure["replacement_shipment_status"],
+                    "original_shipment_unchanged": True,
+                    "refund_operation_status": "timed_out",
+                    "refund_committed": refund_committed,
+                    "manual_review_required": True,
+                },
             }
         except (SQLAlchemyError, TransientFailure, LostResponse) as error:
             reconcile = not isinstance(error, TransientFailure)

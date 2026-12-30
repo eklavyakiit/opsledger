@@ -8,11 +8,38 @@ import re
 from google.adk.tools import FunctionTool, ToolContext
 
 from backend.chaos import FIXED_CHAOS
+from backend.money import configured_money, display_amounts
 from backend.refund_workflow import RefundRequest, outcome, record_event, run_workflow
 from .guardrails import MAX_ID, account_scope, actor_scope, budget, chaos_enabled, development_enabled, turn_context
 from .memory import select_order
 
 CONFIRMATION_NAME = "adk_request_confirmation"
+
+
+def current_refund_confirmation(session, agent_name: str):
+    """Find the latest single refund control for the currently selected order."""
+    for event in reversed(session.events):
+        if event.author != agent_name:
+            continue
+        matches = []
+        for call in event.get_function_calls():
+            if call.name != CONFIRMATION_NAME or call.id not in (event.long_running_tool_ids or ()):
+                continue
+            original = (call.args or {}).get("originalFunctionCall")
+            if isinstance(original, dict) and original.get("name") == "request_refund":
+                matches.append((call.id, original))
+        if matches:
+            if len(matches) != 1:
+                return None
+            confirmation_id, original = matches[0]
+            order_id = (original.get("args") or {}).get("order_id")
+            if (session.state.get("active_order_id") != order_id or not order_id
+                    or session.state.get("active_refund_control") != {
+                        "order_id": order_id, "call_id": original.get("id"),
+                    }):
+                return None
+            return confirmation_id, original.get("id")
+    return None
 
 
 def _has_client_confirmation(tool_context: ToolContext) -> bool:
@@ -24,16 +51,8 @@ def _has_client_confirmation(tool_context: ToolContext) -> bool:
         response.id for response in latest_user.get_function_responses()
         if response.name == CONFIRMATION_NAME and response.id
     }
-    for event in events:
-        for call in event.get_function_calls():
-            if (
-                call.name == CONFIRMATION_NAME and call.id in response_ids
-                and call.id in (event.long_running_tool_ids or ())
-            ):
-                original = (call.args or {}).get("originalFunctionCall")
-                if isinstance(original, dict) and original.get("id") == tool_context.function_call_id:
-                    return True
-    return False
+    current = current_refund_confirmation(tool_context.session, tool_context.agent_name)
+    return bool(current and current[0] in response_ids and current[1] == tool_context.function_call_id)
 
 
 async def request_refund(order_id: int, tool_context: ToolContext) -> dict:
@@ -101,15 +120,21 @@ async def request_refund(order_id: int, tool_context: ToolContext) -> dict:
     if response.get("status") == "pending":
         details = response["details"]
         select_order(tool_context, order_id, response["account_id"], "refund_requested")
+        tool_context.state["active_refund_control"] = {
+            "order_id": order_id, "call_id": tool_context.function_call_id,
+        }
         tool_context.state["pending_refund_operations"] = {
             **tool_context.state.get("pending_refund_operations", {}),
             str(order_id): response["operation_id"],
         }
         evidence = ", ".join(details["citations"]) or "No policy citation returned"
+        label = details.get("currency")
+        if not label or label == "XXX":
+            label = "stored units"
         tool_context.request_confirmation(
             hint=(
                 f"Refund order {order_id} ({details['product']}, {details['order_status']}) "
-                f"for {details['refund_amount']} {details['currency']}. "
+                f"for {details['refund_amount']} {label}. "
                 f"{details['reason']}. Policies: {evidence}. "
                 f"{details['consequence']} Expires at {details['expires_at']}."
             ),
@@ -123,6 +148,9 @@ async def request_refund(order_id: int, tool_context: ToolContext) -> dict:
         pending = dict(tool_context.state.get("pending_refund_operations", {}))
         pending.pop(str(order_id), None)
         tool_context.state["pending_refund_operations"] = pending
+    if response.get("success"):
+        response["money"] = configured_money()
+        response["display_amounts"] = display_amounts(response, "refund_amount")
     return response
 
 

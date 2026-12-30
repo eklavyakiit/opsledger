@@ -1,4 +1,4 @@
-﻿"""Run the Part D dataset through the production ADK agent or validate it offline."""
+"""Run the Part D dataset through the production ADK agent or validate it offline."""
 
 import argparse
 import asyncio
@@ -23,7 +23,7 @@ from backend import refund_workflow as workflow
 from backend.refund_service import execute_refund_operation
 from knowledge_base.retriever import load_policies
 
-from .checks import checked, grade
+from .checks import checked, citation_check, grade, money_and_citations, money_label_check, response_checks
 from .fixtures import FINANCIAL_TABLES, isolated_case, load_dataset, snapshot
 
 OUTPUTS = Path(__file__).with_name("outputs")
@@ -38,6 +38,17 @@ CREDENTIAL_TEXT = re.compile(
 )
 TOKEN_FIELDS = ("prompt_token_count", "candidates_token_count", "total_token_count",
                 "cached_content_token_count", "thoughts_token_count")
+
+
+def provider_classification(code, detail="", error_type=""):
+    """Classify provider failures without storing raw SDK or provider messages."""
+    if str(code).upper() not in {"429", "RESOURCE_EXHAUSTED"} and "resourceexhausted" not in error_type.casefold():
+        return "execution_error"
+    if re.search(r"\blimit\s*[:=]\s*0\b|per[ _-]?day|daily quota|billing quota|insufficient quota", detail, re.I):
+        return "provider_hard_quota"
+    if re.search(r"per[ _-]?minute", detail, re.I):
+        return "provider_rate_limit"
+    return "provider_resource_exhausted"
 
 
 def redact(value, private):
@@ -178,7 +189,8 @@ def capture(event, turn, call_index, usage, runtime):
     if event.error_code:
         code = str(event.error_code)
         turn["errors"].append({"type": "ADK error event",
-                               "code": code if re.fullmatch(r"[A-Z0-9_]{1,30}", code) else "unspecified"})
+                               "code": code if re.fullmatch(r"[A-Z0-9_]{1,30}", code) else "unspecified",
+                               "classification": provider_classification(code, event.error_message or "")})
 
 
 def pick_confirmation(step, turns, state, case):
@@ -266,7 +278,8 @@ async def run_case(case, defaults, model, known):
                             async for event in events:
                                 capture(event, turn, call_index, usage, runtime)
                     except Exception as error:
-                        turn["errors"].append({"type": type(error).__name__})
+                        turn["errors"].append({"type": type(error).__name__, "classification":
+                            provider_classification(getattr(error, "code", None), str(error), type(error).__name__)})
                     finally:
                         snapshots[f"after_turn_{number}"] = snapshot()
                     if turn["errors"]:
@@ -317,6 +330,8 @@ def markdown(report):
         return f"{fence}\n{text}\n{fence}"
     overall = report["summary"]["overall"]
     lines = ["# OpsLedger Part D evaluation", "", f"Run at {report['started_at_utc']}",
+             f"Stop reason: {report.get('stop_reason') or 'none'}",
+             f"Remaining cases: {', '.join(report.get('remaining_case_ids', [])) or 'none'}",
              f"Model: {report['model']}",
              f"Overall pass rate: {overall['pass_rate_percent']}% ({overall['pass']}/{overall['total']})", "",
              "| Category | Passed | Failed | Errors | Review required | Pass rate |",
@@ -337,27 +352,72 @@ def markdown(report):
     return "\n".join(lines) + "\n"
 
 
+def write_checkpoint(base, report):
+    for suffix, content in (("json", json.dumps(report, indent=2, ensure_ascii=False) + "\n"),
+                            ("md", markdown(report))):
+        target = Path(f"{base}.{suffix}")
+        temporary = target.with_suffix(target.suffix + ".tmp")
+        temporary.write_text(content, encoding="utf-8")
+        temporary.replace(target)
+
+
 async def evaluate(cases, defaults, model):
     known = {f'[{p["document"]}, {p["section"]}]' for p in load_policies()}
     started = datetime.now(timezone.utc)
-    results = []
-    for case in cases:
-        result = await run_case(case, defaults, model, known)
-        results.append(result)
-        print(f"{case['id']}: {result['status']}", flush=True)
-    report = {"started_at_utc": started.isoformat(), "model": model,
-              "summary": summarize(results), "cases": results}
     OUTPUTS.mkdir(parents=True, exist_ok=True)
     base = OUTPUTS / (started.strftime("%Y%m%dT%H%M%S.%fZ") + "-" + uuid4().hex[:8])
-    json_path = Path(str(base) + ".json")
-    markdown_path = Path(str(base) + ".md")
-    with json_path.open("x", encoding="utf-8") as handle:
-        json.dump(report, handle, indent=2, ensure_ascii=False)
-        handle.write("\n")
-    with markdown_path.open("x", encoding="utf-8") as handle:
-        handle.write(markdown(report))
-    print(f"Reports written to {json_path} and {markdown_path}")
-    return int(any(result["status"] != "pass" for result in results))
+    remaining = [case["id"] for case in cases]
+    results = []
+    report = {"started_at_utc": started.isoformat(), "model": model,
+              "summary": summarize(results), "cases": results,
+              "remaining_case_ids": remaining, "stop_reason": None}
+    try:
+        for case in cases:
+            result = await run_case(case, defaults, model, known)
+            results.append(result)
+            remaining.pop(0)
+            report["summary"] = summarize(results)
+            print(f"{case['id']}: {result['status']}", flush=True)
+            classifications = {error.get("classification") for error in result["errors"]}
+            for reason in ("provider_hard_quota", "provider_resource_exhausted", "provider_rate_limit"):
+                if reason in classifications:
+                    report["stop_reason"] = reason
+                    break
+            write_checkpoint(base, report)
+            if report["stop_reason"]:
+                print(f"Stopped on {report['stop_reason']}. Remaining cases: {', '.join(remaining) or 'none'}.")
+                break
+    except asyncio.CancelledError:
+        report["stop_reason"] = "interrupted"
+        write_checkpoint(base, report)
+        raise
+    print(f"Reports written to {base}.json and {base}.md")
+    return int(bool(remaining) or any(result["status"] != "pass" for result in results))
+
+
+def replay_report(path, cases):
+    historical = json.loads(path.read_text(encoding="utf-8-sig"))
+    known = {f'[{p["document"]}, {p["section"]}]' for p in load_policies()}
+    requested = {case["id"]: case for case in cases}
+    print("OFFLINE EVIDENCE REPLAY. Historical outcomes and pass rates are unchanged.")
+    for entry in historical["cases"]:
+        case_id = entry["id"]
+        if case_id not in requested:
+            continue
+        errors = {e.get("classification") or provider_classification(e.get("code"), error_type=e["type"])
+                  for e in entry["errors"]}
+        if errors:
+            print(f"{case_id}: historical execution error ({', '.join(sorted(errors))})")
+            continue
+        turns = dict(enumerate(entry["turns"], 1))
+        checks = [citation_check(turns, known), money_label_check(turns)]
+        if case_id.startswith("A"):
+            checks.extend(c for c in money_and_citations(requested[case_id], turns)
+                          if c["label"] in {"required policy citations", "claim-to-citation support"})
+            checks.extend(response_checks(requested[case_id], turns))
+        print(f"{case_id} ({entry['status']} historically): " +
+              "; ".join(f"{item['label']}={item['status']}" for item in checks))
+
 
 
 async def dry_run(cases, defaults):
@@ -378,13 +438,29 @@ async def dry_run(cases, defaults):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dry-run", action="store_true", help="Validate without running the model")
-    parser.add_argument("--case", help="Run or validate one ID, e.g. B01")
+    parser.add_argument("--case", action="append", help="Select a case ID. Repeat to select several.")
+    parser.add_argument("--resume-from", type=Path, help="Select nonpassing and unrun cases from a prior JSON report")
+    parser.add_argument("--replay-report", type=Path, help="Replay selected citation and language checks offline")
     args = parser.parse_args(argv)
     try:
         dataset = load_dataset()
-        cases = [case for case in dataset["cases"] if args.case is None or case["id"] == args.case.upper()]
-        if not cases:
+        selected = {value.upper() for value in args.case or ()}
+        known_ids = {case["id"] for case in dataset["cases"]}
+        if selected - known_ids:
             parser.error("unknown case ID")
+        if args.resume_from and args.replay_report:
+            parser.error("--resume-from and --replay-report are mutually exclusive")
+        cases = [case for case in dataset["cases"] if not selected or case["id"] in selected]
+        if args.resume_from:
+            previous = json.loads(args.resume_from.read_text(encoding="utf-8-sig"))
+            passed = {case["id"] for case in previous["cases"] if case["status"] == "pass"}
+            cases = [case for case in cases if case["id"] not in passed]
+        if args.replay_report:
+            replay_report(args.replay_report, cases)
+            return 0
+        if not cases:
+            print("No remaining selected cases.")
+            return 0
         model = root_agent.model if isinstance(root_agent.model, str) else getattr(root_agent.model, "model", None)
         if not model or not re.fullmatch(r"[A-Za-z0-9._:/-]+", model) or "gemini" not in model.lower():
             raise ValueError("Configure GEMINI_MODEL to select a Gemini model")
@@ -392,6 +468,9 @@ def main(argv=None):
             asyncio.run(dry_run(cases, dataset["defaults"]))
             return 0
         return asyncio.run(evaluate(cases, dataset["defaults"], model))
+    except KeyboardInterrupt:
+        print("Evaluation interrupted. Completed cases remain in the checkpoint report.", file=sys.stderr)
+        return 130
     except (ValueError, KeyError, TypeError, OSError) as error:
         # Do not print arbitrary exception messages containing provider or DB details.
         if isinstance(error, ValueError):

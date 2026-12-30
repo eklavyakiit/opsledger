@@ -9,10 +9,12 @@ from pathlib import Path
 from unittest.mock import patch
 
 from sqlalchemy import create_engine, select
+from sqlalchemy.exc import SQLAlchemyError
 
 from agent.agent import root_agent
 from agent.runtime import OpsLedgerRuntime
 from backend.eligibility import check_refund_eligibility
+from backend.models import RefundResult
 from backend.read_access import AccessDenied
 from database.db import Base, SessionLocal
 from database.demo import DEMO_NOTES, DEMO_SCENARIOS, add_demo_notes
@@ -87,6 +89,13 @@ class ComplianceTests(unittest.IsolatedAsyncioTestCase):
         events = await self.confirm(prompt)
         result = results(events, "request_refund")[-1]
         self.assertEqual((result["status"], result["http_status"]), ("escalated", 504))
+        self.assertEqual(result["reconciliation"], {
+            "replacement_shipment_status": "cancelled",
+            "original_shipment_unchanged": True,
+            "refund_operation_status": "timed_out",
+            "refund_committed": False,
+            "manual_review_required": True,
+        })
         report = await self.runtime.inspect_order("demo", self.accounts, self.session, order_id)
         self.assertEqual(report["chaos"]["replacement_shipment_status"], "cancelled")
         self.assertEqual(report["chaos"]["refund_status"], "escalated")
@@ -101,6 +110,39 @@ class ComplianceTests(unittest.IsolatedAsyncioTestCase):
                 AuditLog.action == "chaos_shipment_cancelled_refund_timed_out",
             )).all()
             self.assertEqual(len(entries), 1)
+
+    async def test_partial_timeout_with_unavailable_reconciliation_reports_unknown_commit(self):
+        order_id = DEMO_SCENARIOS["partial_shipment_refund"]
+        await self.runtime.set_chaos_mode("demo", self.session, True)
+        prompt = await self.prepare(order_id)
+        with patch("backend.refund_workflow.execute_refund_operation", side_effect=[
+            RefundResult(success=False, message="No committed refund", order_id=order_id,
+                         idempotency_key="offline", status="not_committed"),
+            SQLAlchemyError("offline reconciliation failure"),
+        ]) as reconcile:
+            result = results(await self.confirm(prompt), "request_refund")[-1]
+        self.assertEqual(reconcile.call_count, 2)
+        self.assertTrue(all(item.kwargs["reconcile_only"] for item in reconcile.call_args_list))
+        self.assertIsNone(result["reconciliation"]["refund_committed"])
+        self.assertTrue(result["reconciliation"]["manual_review_required"])
+        self.assertIn("could not be verified", result["message"])
+
+    async def test_completed_refund_lookup_is_read_only(self):
+        order_id = DEMO_SCENARIOS["temporary_503"]
+        prompt = await self.prepare(order_id)
+        completed = results(await self.confirm(prompt), "request_refund")[-1]
+        self.assertTrue(completed["success"])
+        before = await self.runtime.inspect_order("demo", self.accounts, self.session, order_id)
+        with patch("backend.refund_workflow.execute_refund_operation") as execute:
+            events = await self.message(f"Did my refund for order {order_id} complete?",
+                                        call("lookup_refund", order_id=order_id))
+        refund, = results(events, "lookup_refund")[-1]["data"]["refunds"]
+        self.assertEqual(refund["refund_id"], completed["refund_id"])
+        self.assertEqual(refund["status"], completed["status"])
+        self.assertNotIn("idempotency_key", refund)
+        execute.assert_not_called()
+        self.assertFalse(any(self.runtime.confirmation_requests(event) for event in events))
+        self.assertEqual(await self.runtime.inspect_order("demo", self.accounts, self.session, order_id), before)
 
     async def test_chaos_is_per_session_and_explorer_enforces_scope(self):
         other = (await self.runtime.session("demo")).id
@@ -135,6 +177,16 @@ class ComplianceTests(unittest.IsolatedAsyncioTestCase):
         events = await self.message("What is the rule for zqxv?",
                                     call("search_policy", query="zqxv"))
         self.assertEqual(results(events, "search_policy")[-1]["status"], "escalated")
+
+    async def test_company_fact_search_distinguishes_no_evidence_from_search_failure(self):
+        query = "What is the company's fiscal year end?"
+        with patch("agent.tools.retrieve_policy", return_value=[]) as retrieve:
+            events = await self.message(query, call("search_policy", query=query))
+        retrieve.assert_called_once_with(query)
+        self.assertEqual(results(events, "search_policy")[-1]["status"], "escalated")
+        with patch("agent.tools.retrieve_policy", side_effect=OSError):
+            events = await self.message(query, call("search_policy", query=query))
+        self.assertEqual(results(events, "search_policy")[-1]["status"], "unavailable")
 
     async def test_addendum_changes_fee_without_widening_window(self):
         now = datetime(2027, 1, 1, tzinfo=timezone.utc)

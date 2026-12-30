@@ -9,6 +9,7 @@ from .memory import select_account, select_order
 from .refund_tool import refund_request_tool
 from .security import abuse_category
 from backend.read_access import AccessDenied, authorized_read
+from backend.money import configured_money, display_amounts
 from backend.eligibility import check_refund_eligibility
 from database.queries import (
     get_order_details,
@@ -49,7 +50,8 @@ def _lookup_record(query: Callable, order_id: int, context: ToolContext, intent:
     if category:
         security_event(context, "order_note_quarantined", category)
     select_order(context, order_id, account_id, intent)
-    return {"success": True, "data": jsonable_encoder(result)}
+    return {"success": True, "data": jsonable_encoder(result), "money": configured_money(),
+            "display_amounts": display_amounts(result, "amount")}
 
 
 def lookup_order(order_id: int, tool_context: ToolContext) -> dict:
@@ -68,6 +70,7 @@ def lookup_refund(order_id: int, tool_context: ToolContext) -> dict:
     if response["success"]:
         for refund in response["data"]["refunds"]:
             refund.pop("idempotency_key", None)
+            refund["display_amount"] = display_amounts(refund, "amount").get("amount")
     return response
 
 
@@ -82,19 +85,21 @@ def lookup_order_history(account_id: int, tool_context: ToolContext) -> dict:
         return {"success": False, "message": "Database lookup unavailable"}
 
     select_account(tool_context, account_id)
-    return {"success": True, "data": jsonable_encoder(orders)}
+    for order in orders:
+        order["display_amount"] = display_amounts(order, "amount").get("amount")
+    return {"success": True, "data": jsonable_encoder(orders), "money": configured_money()}
 
 
 def search_policy(query: str, tool_context: ToolContext) -> dict:
-    """Search company policies for relevant information and citations.
+    """Search company documentation for factual information and citations.
 
     Args:
-        query: A question about company policies.
+        query: The company fact or policy the user wants to verify.
     """
     try:
         results = retrieve_policy(query)
     except (OSError, UnicodeError):
-        return {"success": False, "message": "Policy search unavailable"}
+        return {"success": False, "status": "unavailable", "message": "Policy search unavailable"}
 
     clean_results = []
     for result in results:
@@ -126,7 +131,9 @@ def check_eligibility(order_id: int, tool_context: ToolContext) -> dict:
         return {"success": False, "message": "Refund eligibility check unavailable"}
 
     select_order(tool_context, order_id, account_id, "refund_eligibility")
-    return {"success": True, "data": decision.model_dump(mode="json")}
+    data = decision.model_dump(mode="json")
+    return {"success": True, "data": data, "money": configured_money(),
+            "display_amounts": display_amounts(data, "original_amount", "refund_amount", "restocking_fee")}
 
 
 def get_active_order(tool_context: ToolContext) -> dict:

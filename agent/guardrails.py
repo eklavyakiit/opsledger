@@ -15,6 +15,8 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from database.db import SessionLocal
 from database.models import AuditLog, Order
+from backend.money import configured_money, has_unverified_currency_label
+from knowledge_base.citations import citation_index, normalize_citations
 from .security import abuse_category, contextual_reference, explicit_orders, order_id_reply, refund_intent, user_text
 
 logger = logging.getLogger(__name__)
@@ -74,6 +76,12 @@ def turn_context(context: CallbackContext) -> dict:
     current = state.get("temp:opsledger_intent", {})
     if current.get("invocation") != context.invocation_id:
         message = user_text(context)
+        # On native resume ADK can expose the original user text here.
+        # A structured response must not act like a new order selection.
+        latest_user = next((event for event in reversed(context.session.events)
+                            if event.author == "user"), None)
+        if latest_user is not None and latest_user.get_function_responses():
+            message = ""
         now = time()
         expires_at = state.get(PENDING_REFUND_INTENT)
         pending = expires_at is not None and expires_at > now
@@ -84,6 +92,9 @@ def turn_context(context: CallbackContext) -> dict:
         reply = order_id_reply(message)
         if reply is not None:
             orders = {reply}
+        control = state.get("active_refund_control")
+        if control and orders and orders != {control["order_id"]}:
+            state["active_refund_control"] = None
         refund = refund_intent(message)
         initial_order = state.get("active_order_id")
         ambiguous = state.get("order_context_ambiguous", False)
@@ -162,6 +173,25 @@ def before_model(callback_context: CallbackContext, llm_request: LlmRequest) -> 
                 types.Part(text="[Blocked request omitted]"),
                 *(part for part in parts if not part.text),
             ]})
+    return None
+
+
+def after_model(callback_context: CallbackContext, llm_response: LlmResponse) -> LlmResponse | None:
+    if llm_response.partial or llm_response.content is None:
+        return None
+    for part in llm_response.content.parts or ():
+        unknown = []
+        if part.text and not part.thought and ".md" in part.text.casefold():
+            part.text, unknown = normalize_citations(part.text, citation_index())
+        if (part.text and not part.thought and configured_money()["currency"] is None
+                and has_unverified_currency_label(part.text)):
+            part.text = (
+                "I could not verify the currency used in that answer. "
+                "Use the exact amounts shown in the order or refund details, in stored units."
+            )
+        if unknown:
+            security_event(callback_context, "unresolved_policy_citation", "unknown_or_ambiguous")
+            part.text += "\n\nRefer these unverified citations for human review: " + " ".join(unknown)
     return None
 
 
