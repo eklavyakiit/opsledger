@@ -4,6 +4,8 @@ from sqlalchemy import select
 from database.db import SessionLocal
 from database.models import Account, Order, Shipment, Refund
 from backend.models import EligibilityResult
+from contextlib import nullcontext
+from sqlalchemy.orm import Session
 
 STANDARD_REFUND_WINDOW = 14
 ENTERPRISE_REFUND_WINDOW = 30
@@ -36,8 +38,15 @@ def calculate_days_elapsed(start_date: datetime, now: datetime):
     return (now.date() - start_date.date()).days
 
 
-def check_refund_eligibility(order_id: int) -> EligibilityResult:
-    with SessionLocal() as db:
+def check_refund_eligibility(
+    order_id: int,
+    session: Session | None = None
+) -> EligibilityResult:
+    with (
+        SessionLocal()
+        if session is None
+        else nullcontext(session)
+    ) as db:
         order = db.get(Order, order_id)
 
         if order is None:

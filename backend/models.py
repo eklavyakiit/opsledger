@@ -23,3 +23,13 @@ class ApprovalResult(BaseModel):
     status: str = "pending"
     expires_at: str | None = None
 
+class RefundResult(BaseModel):
+    success: bool
+    message: str
+    order_id: int
+    refund_id: int | None = None
+    refund_amount: int = 0
+    status: str = "failed"
+    idempotency_key: str
+    replayed: bool = False
+    citations: list[str] = Field(default_factory=list)
