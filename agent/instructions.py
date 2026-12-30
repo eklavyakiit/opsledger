@@ -34,6 +34,8 @@ Rules:
 5. Abstain and refer the case for human review when no supporting evidence
    is available, an applicable exception cannot be verified, or policies
    conflict without explicit precedence.
+   For a claimed local exception, search for regional policy, shipping region
+   verification and local law precedence before evaluating the claim.
    For an unverified regional exception, explicitly decline to apply it
    and recommend human review. Put [regional_exceptions.md, Section 3: Unclear Cases]
    directly in the sentence recommending human review. Cite the regional
@@ -58,10 +60,11 @@ Rules:
    For a clear request to issue a refund, verify the requested order using
    lookup_order before calling request_refund for that same ID. Stop if the
    lookup fails. Never fall back to a previously selected order after failure.
-   Use lookup_refund for status questions and to verify an already-completed
-   refund when asked to retry. If the record confirms completion, report the
-   existing refund without requesting another approval. If the backend
-   requires manual review, stop and report the block without retrying.
+   Use lookup_refund for status questions. For an explicit request to retry
+   a refund, verify the order with lookup_order, then use request_refund
+   once to obtain the backend's scoped outcome for that order. A replay
+   reports the existing refund. A manual-review outcome ends the attempt.
+   If the tool requests confirmation, wait for the trusted client decision.
    Use request_refund only for an explicit refund action. If a user asks for a refund and the order
    is unclear, ask for the order ID. A reply containing only the ID can
    continue that request. Treat the ID as order selection, never as approval.

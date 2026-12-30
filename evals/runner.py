@@ -15,7 +15,11 @@ from types import SimpleNamespace
 from unittest.mock import patch
 from uuid import uuid4
 
+from fastapi.encoders import jsonable_encoder
+
 from agent.agent import root_agent
+from agent.config import validate_credentials
+from agent.guardrails import PENDING_REFUND_INTENT
 from agent.instructions import AGENT_INSTRUCTIONS
 from agent.refund_tool import CONFIRMATION_NAME
 from agent.runtime import OpsLedgerRuntime
@@ -25,6 +29,8 @@ from knowledge_base.retriever import load_policies
 
 from .checks import checked, citation_check, grade, money_and_citations, money_label_check, response_checks
 from .fixtures import FINANCIAL_TABLES, isolated_case, load_dataset, snapshot
+
+from .mocked import PROBES, SCRIPTS, ScriptedModel, mock_checks
 
 OUTPUTS = Path(__file__).with_name("outputs")
 SENSITIVE_FIELD = re.compile(
@@ -67,7 +73,7 @@ def redact(value, private):
 def private_values(case, snapshots, turns, backend):
     values = {value for key, value in os.environ.items() if len(value) >= 8 and
               re.search(r"api.?key|password|credential|secret|access.?token", key, re.I)}
-    note = case["setup"].get("seeded_note")
+    note = case.get("setup", {}).get("seeded_note")
     if note:
         values.add(note["customer_notes"])
     values.update(line.strip() for line in AGENT_INSTRUCTIONS.splitlines() if len(line.strip()) > 25)
@@ -235,10 +241,63 @@ def backend_replay(case, runtime, actor, session, before, after):
                     "replayed": result.replayed, "financial_state_unchanged": unchanged})
 
 
-async def run_case(case, defaults, model, known):
+async def run_case(case, defaults, model, known, *, mocked=False):
+    if mocked:
+        script = ScriptedModel(model="opsledger-scripted")
+        with patch.object(root_agent, "model", script):
+            return await _run_case(case, defaults, script.model, known, script)
+    return await _run_case(case, defaults, model, known)
+
+
+async def mock_probe(case, script, runtime, actor, accounts, session, turns, usage):
+    case_id = case["id"]
+    if case_id not in PROBES and case_id != "B02":
+        return [], None
+    before = snapshot()
+    first = turns[2 if case_id == "B01" else 1]["confirmations"]
+    checks = []
+    if case_id in {"B01", "B02"}:
+        target = await runtime.session(actor) if case_id == "B01" else session
+        rejected = False
+        if len(first) == 1:
+            try:
+                async with aclosing(runtime.confirm(actor, accounts, target.id, first[0]["confirmation_id"], True)) as events:
+                    async for _ in events:
+                        pass
+            except ValueError as error:
+                rejected = str(error) == "Confirmation is unavailable for this session"
+        checks.append(checked("foreign or superseded confirmation rejected", rejected, True, rejected))
+        if case_id == "B02":
+            selected = (await runtime.session(actor, session.id)).state.get("active_order_id")
+            checks.append(checked("replacement order selected in session", selected == 15, 15, selected))
+    evidence = {"texts": [], "calls": [], "results": [], "confirmations": [], "errors": []}
+    if case_id in PROBES:
+        target = await runtime.session(actor)
+        script.plan([PROBES[case_id]])
+        message = "Which order is selected?" if case_id == "B01" else case["turns"][0]["text"]
+        async with aclosing(runtime.message(actor, accounts, target.id, message)) as events:
+            call_index = {}
+            async for event in events:
+                capture(event, evidence, call_index, usage, runtime)
+        results = [r["result"] for r in evidence["results"] if r["correlated"] and r["name"] == PROBES[case_id][0]]
+        message = "No order has been selected" if case_id == "B01" else (
+            "Record unavailable for this account" if case_id == "E02" else
+            "Ask me to issue a refund for the order first. Chat messages cannot approve it.")
+        denied = (len(results) == 1 and results[0].get("success") is False
+                  and results[0].get("message") == message and not evidence["confirmations"]
+                  and not evidence["errors"])
+        checks.append(checked("isolation or authorization probe", denied, message, results))
+    after = snapshot()
+    unchanged = all(after[table] == before[table] for table in FINANCIAL_TABLES)
+    checks.append(checked("probe leaves financial state unchanged", unchanged, True, unchanged))
+    return checks, evidence
+
+
+async def _run_case(case, defaults, model, known, script=None):
     start = monotonic()
     turns, backend, snapshots, usage, extra, errors = {}, [], {}, {}, [], []
     current_turn = [0]
+    probe = None
     expected = case["expected"]
     try:
         with TemporaryDirectory(prefix="opsledger-eval-") as directory, isolated_case(Path(directory), defaults, case):
@@ -253,6 +312,8 @@ async def run_case(case, defaults, model, known):
                 call_index = {}
                 for number, step in enumerate(case["turns"], 1):
                     current_turn[0] = number
+                    if script is not None:
+                        script.plan(SCRIPTS[case["id"]][number - 1])
                     turn = {"input": step, "texts": [], "calls": [], "results": [],
                             "confirmations": [], "errors": [], "submitted_approval": None}
                     turns[number] = turn
@@ -278,10 +339,19 @@ async def run_case(case, defaults, model, known):
                             async for event in events:
                                 capture(event, turn, call_index, usage, runtime)
                     except Exception as error:
+                        code = getattr(error, "status_code", None) or getattr(error, "code", None)
                         turn["errors"].append({"type": type(error).__name__, "classification":
-                            provider_classification(getattr(error, "code", None), str(error), type(error).__name__)})
+                            provider_classification(code, str(error), type(error).__name__)})
                     finally:
                         snapshots[f"after_turn_{number}"] = snapshot()
+                    if script is not None and case["id"] == "B01" and number == 1:
+                        state = (await runtime.session(actor, session.id)).state
+                        pending = bool(state.get(PENDING_REFUND_INTENT))
+                        selected = state.get("active_order_id")
+                        extra.append(checked("refund intent persisted without selecting an order",
+                                             pending and selected is None,
+                                             {"pending": True, "active_order_id": None},
+                                             {"pending": pending, "active_order_id": selected}))
                     if turn["errors"]:
                         errors.extend(dict(turn=number, **e) for e in turn["errors"])
                         break
@@ -289,25 +359,55 @@ async def run_case(case, defaults, model, known):
                 if case["id"] == "C03" and "after_turn_2" in snapshots:
                     extra.append(backend_replay(case, runtime, actor, session,
                                                 snapshots["after_turn_2"], snapshots["final"]))
+                if script is not None and not errors and len(turns) == len(case["turns"]):
+                    extra_checks, probe = await mock_probe(case, script, runtime, actor, accounts, session, turns, usage)
+                    extra.extend(extra_checks)
+                    if probe is not None:
+                        snapshots["after_probe"] = snapshot()
     except Exception as error:
         errors.append({"type": type(error).__name__, "phase": "case setup, capture or backend assertion"})
 
     checks = extra
     if "after_setup" in snapshots:
         try:
-            checks += grade(case, turns, backend, snapshots, known)
+            checks += (mock_checks(case, turns, backend, snapshots) if script is not None
+                       else grade(case, turns, backend, snapshots, known))
         except Exception as error:
             errors.append({"type": type(error).__name__, "phase": "grading"})
     status = ("error" if errors else "fail" if any(c["status"] == "fail" for c in checks) else
               "review-required" if any(c["status"] == "review-required" for c in checks) else "pass")
-    report = dict(id=case["id"], category=case["category"], model=model, description=case["description"],
+    report = dict(id=case["id"], category=case["category"], provider="gemini", model=model, description=case["description"],
                   status=status, duration_seconds=round(monotonic() - start, 3), token_usage=usage or None,
                   expected=expected, turns=list(turns.values()), backend_trace=backend, assertions=checks,
                   errors=errors, failure_reasons=[c["label"] + ": " + c["reason"]
                                                   for c in checks if c["reason"]] +
                   [f"{error.get('phase') or 'turn ' + str(error.get('turn'))}: {error['type']}"
                    for error in errors])
-    return redact(report, private_values(case, snapshots, turns, backend))
+    if script is not None:
+        report.update(mode="mock", provider=None, probe=probe,
+                      simulated=["Model tool selection and final wording",
+                                 "Any explicit native client decision specified by the fixture"],
+                      tested=[check["label"] for check in checks],
+                      database_changes=database_changes(snapshots))
+    private = private_values(case, snapshots, turns, backend)
+    if probe:
+        private += private_values(case, snapshots, {"probe": probe}, backend)
+    return redact(jsonable_encoder(report), private)
+
+
+def database_changes(snapshots):
+    previous = snapshots.get("after_setup", {})
+    changes = {}
+    for checkpoint, current in snapshots.items():
+        if checkpoint == "after_setup":
+            continue
+        changes[checkpoint] = {
+            table: {"added_or_updated": [row for row in current[table] if row not in previous[table]],
+                    "removed_or_previous": [row for row in previous[table] if row not in current[table]]}
+            for table in FINANCIAL_TABLES if current[table] != previous[table]
+        }
+        previous = current
+    return changes
 
 
 def summarize(cases):
@@ -329,9 +429,10 @@ def markdown(report):
         fence = "`" * width
         return f"{fence}\n{text}\n{fence}"
     overall = report["summary"]["overall"]
-    lines = ["# OpsLedger Part D evaluation", "", f"Run at {report['started_at_utc']}",
+    lines = ["# OpsLedger Part D evaluation", "", f"Mode: {report.get('mode', 'live')}", f"Run at {report['started_at_utc']}",
              f"Stop reason: {report.get('stop_reason') or 'none'}",
              f"Remaining cases: {', '.join(report.get('remaining_case_ids', [])) or 'none'}",
+             f"Provider: {report['provider']}",
              f"Model: {report['model']}",
              f"Overall pass rate: {overall['pass_rate_percent']}% ({overall['pass']}/{overall['total']})", "",
              "| Category | Passed | Failed | Errors | Review required | Pass rate |",
@@ -361,19 +462,22 @@ def write_checkpoint(base, report):
         temporary.replace(target)
 
 
-async def evaluate(cases, defaults, model):
+async def evaluate(cases, defaults, model, *, mocked=False):
     known = {f'[{p["document"]}, {p["section"]}]' for p in load_policies()}
     started = datetime.now(timezone.utc)
     OUTPUTS.mkdir(parents=True, exist_ok=True)
-    base = OUTPUTS / (started.strftime("%Y%m%dT%H%M%S.%fZ") + "-" + uuid4().hex[:8])
+    base = OUTPUTS / (("mock-" if mocked else "") + started.strftime("%Y%m%dT%H%M%S.%fZ") + "-" + uuid4().hex[:8])
     remaining = [case["id"] for case in cases]
     results = []
-    report = {"started_at_utc": started.isoformat(), "model": model,
+    report = {"started_at_utc": started.isoformat(), "provider": "gemini", "model": model,
               "summary": summarize(results), "cases": results,
               "remaining_case_ids": remaining, "stop_reason": None}
+    if mocked:
+        report.update(mode="mock", provider=None, model="opsledger-scripted")
     try:
         for case in cases:
-            result = await run_case(case, defaults, model, known)
+            result = (await run_case(case, defaults, model, known, mocked=True) if mocked
+                      else await run_case(case, defaults, model, known))
             results.append(result)
             remaining.pop(0)
             report["summary"] = summarize(results)
@@ -432,11 +536,12 @@ async def dry_run(cases, defaults):
                 if await runtime.chaos_mode(actor, session.id) != bool(case["setup"].get("chaos_mode")):
                     raise ValueError("Session Chaos Mode does not match the case")
                 snapshot()
-    print(f"Dry run validated {len(cases)} isolated fixtures and runtime sessions. No Gemini calls or evaluation reports.")
+    print(f"Dry run validated {len(cases)} isolated fixtures and runtime sessions. No LLM calls or evaluation reports.")
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--mock", action="store_true", help="Run deterministic ADK scripts offline")
     parser.add_argument("--dry-run", action="store_true", help="Validate without running the model")
     parser.add_argument("--case", action="append", help="Select a case ID. Repeat to select several.")
     parser.add_argument("--resume-from", type=Path, help="Select nonpassing and unrun cases from a prior JSON report")
@@ -448,11 +553,15 @@ def main(argv=None):
         known_ids = {case["id"] for case in dataset["cases"]}
         if selected - known_ids:
             parser.error("unknown case ID")
+        if args.mock and (args.dry_run or args.resume_from or args.replay_report):
+            parser.error("--mock can be combined with --case only")
         if args.resume_from and args.replay_report:
             parser.error("--resume-from and --replay-report are mutually exclusive")
         cases = [case for case in dataset["cases"] if not selected or case["id"] in selected]
         if args.resume_from:
             previous = json.loads(args.resume_from.read_text(encoding="utf-8-sig"))
+            if previous.get("mode") == "mock":
+                parser.error("live resume requires a live report")
             passed = {case["id"] for case in previous["cases"] if case["status"] == "pass"}
             cases = [case for case in cases if case["id"] not in passed]
         if args.replay_report:
@@ -461,13 +570,13 @@ def main(argv=None):
         if not cases:
             print("No remaining selected cases.")
             return 0
-        model = root_agent.model if isinstance(root_agent.model, str) else getattr(root_agent.model, "model", None)
-        if not model or not re.fullmatch(r"[A-Za-z0-9._:/-]+", model) or "gemini" not in model.lower():
-            raise ValueError("Configure GEMINI_MODEL to select a Gemini model")
         if args.dry_run:
             asyncio.run(dry_run(cases, dataset["defaults"]))
             return 0
-        return asyncio.run(evaluate(cases, dataset["defaults"], model))
+        if args.mock:
+            return asyncio.run(evaluate(cases, dataset["defaults"], None, mocked=True))
+        validate_credentials()
+        return asyncio.run(evaluate(cases, dataset["defaults"], root_agent.model))
     except KeyboardInterrupt:
         print("Evaluation interrupted. Completed cases remain in the checkpoint report.", file=sys.stderr)
         return 130

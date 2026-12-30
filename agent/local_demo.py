@@ -5,6 +5,7 @@ import os
 import re
 
 from google.adk.cli import main as adk_main
+from sqlalchemy.exc import SQLAlchemyError
 
 from database.db import SessionLocal
 from database.demo import demo_accounts
@@ -13,6 +14,8 @@ from .guardrails import MAX_MODELS, configure_local_demo
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--account-id", required=True, type=int,
+                        help="Synthetic account ID to authorize for this loopback server")
     parser.add_argument("--currency", default=os.getenv("OPSLEDGER_REFUND_CURRENCY"),
                         help="Currency code for the demo's stored amounts")
     parser.add_argument("--scale", default=os.getenv("OPSLEDGER_REFUND_SCALE"),
@@ -31,7 +34,11 @@ def main() -> None:
             accounts = demo_accounts(db)
     except ValueError as error:
         parser.error(str(error))
-    configure_local_demo(accounts)
+    except SQLAlchemyError:
+        parser.error("Could not read the local demo database. Start from the repository root with the original seeded opsledger.db.")
+    if args.account_id not in accounts:
+        parser.error("Select an account ID from the verified synthetic demo database.")
+    configure_local_demo(frozenset({args.account_id}))
     os.environ["OPSLEDGER_REFUND_CURRENCY"] = currency
     os.environ["OPSLEDGER_REFUND_SCALE"] = args.scale
     os.environ["OPSLEDGER_REFUND_SIMULATION"] = args.simulation or ""

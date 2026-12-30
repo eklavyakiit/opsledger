@@ -5,10 +5,10 @@ Start the native ADK Web demo from the repository root using the existing uv env
 ```powershell
 $currency = Read-Host 'Enter the currency code for the seeded amounts (three letters)'
 $scale = Read-Host 'Enter the stored amount decimal scale (0-4)'
-uv run --no-sync python -m agent.local_demo --currency $currency --scale $scale
+uv run --no-sync python -m agent.local_demo --account-id 4 --currency $currency --scale $scale
 ```
 
-The launcher verifies the original SQLite seed, scopes the development actor to its seeded accounts, and binds the server to `127.0.0.1`. The durable operation stays bound to its ADK session. The old `OPSLEDGER_LOCAL_REFUNDS` and `OPSLEDGER_LOCAL_ACCOUNTS` variables no longer grant access. A plain `adk web` server remains read-only for refund actions.
+The launcher verifies the original SQLite seed, authorizes only the selected synthetic account for local Web sessions, and binds the server to `127.0.0.1`. Account 4 owns orders 2, 5, 16, 20 and 24. Use a new Web session after changing accounts. The durable operation stays bound to its ADK session. A plain `adk web` process has no trusted demo account scope and cannot access account records.
 
 SQLite stores authoritative integer amounts. The repository does not declare their currency or scale. For synthetic data use `XXX` and scale `0` to display exact stored units. `XXX` is a configuration sentinel and is never a currency label. The additive `money` metadata exposes `unit: "stored_integer"`, `currency: null`, and `scale: 0` in this mode. With an explicitly verified currency and scale, use the provided display values and append the currency code once. Scale 2 displays 100 stored units as 1.00. Never rescale integer fields in SQLite or automatically infer a currency. The confirmation payload includes integer `refund_amount_units` and `restocking_fee_units` alongside the existing display strings.
 
@@ -32,7 +32,7 @@ Append `--simulation VALUE` to the demo launch command to enable a scenario. The
 | `unavailable` | Every execution attempt sees service unavailability, exercising retry exhaustion. |
 | `permanent` | Execution stops after the first attempt, then reconciles and escalates if needed. |
 
-Omit `--simulation` on the next launch to disable simulation.
+Select the account that owns the scenario's order when launching. Omit `--simulation` on the next launch to disable simulation.
 
 ## Execution limits
 
@@ -71,3 +71,17 @@ Keep the CLI simulations for development. The session toggle selects fixed order
 Use `uv sync --locked` with Python 3.13 or later. The lockfile pins direct and transitive packages. The legacy empty requirements.txt is not the dependency source. Configure the model and credentials as deployment secrets. Set `OPSLEDGER_DB_PATH` in the process environment before running `uv run --locked python -m database.init_db` and `uv run --locked python -m database.seed` for a new, isolated demo database. The default SQLite path is relative to the working directory. The local ADK launcher remains bound to loopback.
 
 A public app must supply authentication and tenant-scoped session storage, and use isolated synthetic data with no production or administrative credentials. This repository does not connect to payment or fulfillment providers. Real payment verification, original-method refunds, and real shipment cancellation are outside the synthetic backend. Keep public demo environments isolated so visitor refunds do not consume another visitor's presets.
+
+## Gemini configuration
+
+Use `.env.example` as a reference for your local `.env`. Set `GEMINI_MODEL` and `GOOGLE_API_KEY` for native Gemini through Google ADK. Keep `GOOGLE_GENAI_USE_ENTERPRISE=0` for the Gemini Developer API. Store real keys only in local or deployment secrets. An exported PowerShell environment variable takes precedence over its `.env` value. Restart OpsLedger after changing the model.
+
+Offline dry runs validate the model configuration and isolated fixtures without using credentials. Live evaluation reports include the provider and model.
+
+```powershell
+uv run --locked python -m evals.runner --dry-run
+```
+
+After authorizing live calls, run `uv run --locked python -m evals.runner --case D03` for a read-only policy case or `uv run --locked python -m evals.runner --case B03` for the scripted native-confirmation fixture in an isolated synthetic database. Run `uv run --locked python -m evals.runner` for the complete suite.
+
+The scripted fixture tests the ADK confirmation handoff. For a manual browser check, use the local demo with an isolated synthetic database and click the native confirmation control. Typing approval into the conversation must leave the refund uncommitted.

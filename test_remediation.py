@@ -192,12 +192,13 @@ class CheckpointTests(unittest.IsolatedAsyncioTestCase):
             history = Path(directory) / "historical.json"
             history.write_text("{}", encoding="utf-8")
             with patch("evals.runner.run_case", run), redirect_stdout(io.StringIO()):
-                code = await evaluate(data["cases"][:3], data["defaults"], "offline")
+                code = await evaluate(data["cases"][:3], data["defaults"], "gemini-offline")
             self.assertEqual(code, 1)
             self.assertEqual(run.await_count, 2)
             self.assertEqual(history.read_text(encoding="utf-8"), "{}")
             report_path = next(p for p in Path(directory).glob("*.json") if p != history)
             report = json.loads(report_path.read_text(encoding="utf-8"))
+            self.assertEqual((report["provider"], report["model"]), ("gemini", "gemini-offline"))
             self.assertEqual(report["remaining_case_ids"], ["A03"])
             self.assertEqual([row["status"] for row in report["cases"]], ["pass", "error"])
             self.assertEqual(report["stop_reason"], "provider_hard_quota")
