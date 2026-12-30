@@ -1,0 +1,168 @@
+
+import re
+from pathlib import Path
+from collections import Counter
+
+POLICY_DIR = Path(__file__).parent / "policies"
+
+SYNONYMS = {
+    "broken": ["defective", "damaged", "malfunctioning"],
+    "damaged": ["defective", "broken"],
+    "malfunctioning": ["defective", "broken"],
+    "refund": ["reimbursement", "money back"],
+    "reimbursement": ["refund"],
+    "cancel": ["cancellation"],
+    "cancelled": ["cancellation"],
+    "late": ["delayed"],
+    "delay": ["delayed"],
+    "enterprise": ["account tier"],
+    "restocking": ["restocking fee"],
+}
+
+STOPWORDS = {
+    "the", "is", "a", "an", "and", "or", "to", "of",
+    "in", "on", "for", "can", "be", "my", "i", "we",
+    "what", "how", "does", "do", "are", "was", "it",
+    "this", "that", "with", "by", "from", "customer"
+}
+
+
+def tokenize(text):
+    """
+    Convert text into normalized searchable tokens.
+    """
+    return re.findall(r"\b[a-z0-9]+\b", text.lower())
+
+
+def expand_query(query):
+    """
+    Expand query terms using a small synonym dictionary.
+    """
+    words = tokenize(query)
+    expanded = set(words)
+
+    for word in words:
+        if word in SYNONYMS:
+            for synonym in SYNONYMS[word]:
+                expanded.update(tokenize(synonym))
+
+    return expanded
+
+
+def load_policies():
+    """
+    Load Markdown documents and split them into sections.
+    """
+    documents = []
+
+    for path in sorted(POLICY_DIR.glob("*.md")):
+        content = path.read_text(encoding="utf-8")
+
+        current_section = path.stem.replace("_", " ").title()
+        section_content = []
+
+        for line in content.splitlines():
+            heading = re.match(r"^#{1,2}\s+(.+)", line)
+
+            if heading:
+                if section_content:
+                    text = "\n".join(section_content).strip()
+
+                    if text:
+                        documents.append({
+                            "document": path.name,
+                            "section": current_section,
+                            "content": text
+                        })
+
+                current_section = heading.group(1).strip()
+                section_content = []
+
+            else:
+                if line.strip():
+                    section_content.append(line.strip())
+
+        if section_content:
+            text = "\n".join(section_content).strip()
+
+            if text:
+                documents.append({
+                    "document": path.name,
+                    "section": current_section,
+                    "content": text
+                })
+
+    return documents
+
+
+def score_section(query, query_terms, section):
+    content_tokens = tokenize(
+        section["section"] + " " + section["content"]
+    )
+
+    content_counts = Counter(content_tokens)
+    score = 0
+
+    for term in query_terms:
+        if term not in STOPWORDS:
+            score += min(content_counts[term], 3)
+
+    normalized_content = " ".join(
+        tokenize(section["content"])
+    )
+    normalized_query = " ".join(tokenize(query))
+
+    if normalized_query and normalized_query in normalized_content:
+        score += 3
+
+    return score
+
+
+def retrieve_policy(query, top_k=5):
+    """
+    Retrieve the most relevant policy sections.
+    """
+    global query_text
+    query_text = query
+
+    sections = load_policies()
+    query_terms = expand_query(query)
+
+    results = []
+
+    for section in sections:
+        score = score_section(query, query_terms, section)
+
+        if score > 0:
+            results.append({
+                **section,
+                "score": score,
+                "citation": (
+                    f"[{section['document']}, "
+                    f"{section['section']}]"
+                )
+            })
+
+    results.sort(
+        key=lambda item: item["score"],
+        reverse=True
+    )
+
+    return results[:top_k]
+
+
+if __name__ == "__main__":
+    query = input("Enter your policy question: ")
+
+    results = retrieve_policy(query)
+
+    if not results:
+        print("\nNo relevant policy sections found.")
+    else:
+        for result in results:
+            print("\n" + "=" * 60)
+            print("Document:", result["document"])
+            print("Section:", result["section"])
+            print("Score:", result["score"])
+            print("Citation:", result["citation"])
+            print("\nContent:\n", result["content"])
