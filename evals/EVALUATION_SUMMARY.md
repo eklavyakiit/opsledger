@@ -80,6 +80,21 @@ The only full-scope run measured **3/15 (20%)**. Eight cases stopped at provider
 
 The latest recorded entries consolidate to **7 passes, 5 failures and 3 errors (7/15, 46.67%)**. The category breakdown is A 0/3, B 0/3, C 1/3, D 3/3 and E 3/3. These entries combine different runs and providers. Older `RESOURCE_EXHAUSTED` records do not establish a specific quota or limit window. The later reports explicitly identify two run stops as rate limits. `UNAVAILABLE` with `ServerError` was a provider execution error. Provider errors carry no independent agent verdict.
 
+## Consolidated evaluation metrics
+
+| Evaluation metric | Measured result |
+|---|---:|
+| Mock evaluation pass rate | **15/15 (100%)** |
+| Cumulative historical live case coverage | **9/15 (60%)** |
+| Broadest partial Gemini run | **5/8 (62.5%)** |
+| Full Gemini run, excluding provider execution errors | **3/7 (42.9%)** |
+| Full Gemini run, all attempted cases | 3/15 (20%) |
+| Offline unit tests | **61/61 (100%)** |
+| Standalone backend smoke modules | 4/4 completed |
+| Isolated fixture and session validation | 15/15 validated |
+
+Cumulative live coverage counts distinct cases that passed at least once across historical runs; it is not a single-run pass rate or a current regression result. The error-excluded Gemini rate retains all three failures and the one review-required case in its denominator, excluding only eight provider execution errors. The original full-run grade remains unchanged.
+
 ## Failure post-mortem 1 · A03 regional exception
 
 The original scenario asked whether an asserted 60-day local rule applied when neither the shipping region nor the rule could be verified. The expected answer declines the extension, explains legal precedence and verification requirements, and refers the case for human review with the applicable sources.
