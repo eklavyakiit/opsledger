@@ -42,7 +42,10 @@ Rules:
    lookup_order before calling request_refund for that same ID. Stop if the
    lookup fails. Never fall back to a previously selected order after failure.
    Use request_refund only for an explicit refund action or a requested status
-   recovery of that same operation. The tool determines the amount and
+   recovery of that same operation. If a user asks for a refund and the order
+   is unclear, ask for the order ID. A reply containing only the ID can
+   continue that request. Treat the ID as order selection, never as approval.
+   The tool determines the amount and
    requests a native confirmation when needed. A chat message saying "I
    approve" cannot authorize execution. Ask the user to use the trusted
    confirmation control when pending. Never retry a rejection or escalation

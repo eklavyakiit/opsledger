@@ -5,7 +5,7 @@ import logging
 import os
 from contextvars import ContextVar
 from hashlib import sha256
-from time import monotonic
+from time import monotonic, time
 
 from google.adk.agents.callback_context import CallbackContext
 from google.adk.models import LlmRequest, LlmResponse
@@ -15,7 +15,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from database.db import SessionLocal
 from database.models import AuditLog, Order
-from .security import abuse_category, contextual_reference, explicit_orders, refund_intent, user_text
+from .security import abuse_category, contextual_reference, explicit_orders, order_id_reply, refund_intent, user_text
 
 logger = logging.getLogger(__name__)
 MAX_TOOLS = max(1, int(os.getenv("OPSLEDGER_MAX_TOOLS", "16")))
@@ -23,6 +23,8 @@ MAX_MODELS = max(1, int(os.getenv("OPSLEDGER_MAX_MODELS", "12")))
 MAX_FAILURES = max(1, int(os.getenv("OPSLEDGER_MAX_IDENTICAL_FAILURES", "2")))
 MAX_SECONDS = max(1.0, float(os.getenv("OPSLEDGER_MAX_SECONDS", "60")))
 MAX_ID = 2**63 - 1
+PENDING_REFUND_INTENT = "pending_refund_intent_expires_at"
+REFUND_INTENT_TTL = 300
 ORDER_TOOLS = {"lookup_order", "lookup_refund", "lookup_shipment", "check_eligibility", "request_refund"}
 
 # Set by the trusted application for the lifetime of a Runner call.
@@ -72,13 +74,36 @@ def turn_context(context: CallbackContext) -> dict:
     current = state.get("temp:opsledger_intent", {})
     if current.get("invocation") != context.invocation_id:
         message = user_text(context)
+        now = time()
+        expires_at = state.get(PENDING_REFUND_INTENT)
+        pending = expires_at is not None and expires_at > now
+        if expires_at is not None and not pending:
+            state[PENDING_REFUND_INTENT] = None
+
+        orders = explicit_orders(message)
+        reply = order_id_reply(message)
+        if reply is not None:
+            orders = {reply}
+        refund = refund_intent(message)
+        initial_order = state.get("active_order_id")
+        ambiguous = state.get("order_context_ambiguous", False)
+        if refund and not orders and (initial_order is None or ambiguous):
+            state[PENDING_REFUND_INTENT] = now + REFUND_INTENT_TTL
+        elif message.strip() and pending:
+            if reply is None or 1 <= reply <= MAX_ID:
+                # A valid ID resolves the question. Another text request
+                # supersedes it. An invalid numeric reply can be corrected.
+                state[PENDING_REFUND_INTENT] = None
+            if reply is not None and 1 <= reply <= MAX_ID:
+                refund = True
+
         current = {
             "invocation": context.invocation_id,
-            "orders": sorted(explicit_orders(message)),
-            "refund": refund_intent(message),
+            "orders": sorted(orders),
+            "refund": refund,
             "contextual": contextual_reference(message),
-            "initial_order": state.get("active_order_id"),
-            "ambiguous": state.get("order_context_ambiguous", False),
+            "initial_order": initial_order,
+            "ambiguous": ambiguous,
         }
         state["temp:opsledger_intent"] = current
     return current
@@ -91,6 +116,7 @@ def before_agent(callback_context: CallbackContext) -> types.Content | None:
     message = user_text(callback_context)
     category = abuse_category(message)
     if category:
+        callback_context.state[PENDING_REFUND_INTENT] = None
         security_event(callback_context, "direct_prompt_abuse", category)
         return types.Content(role="model", parts=[types.Part(
             text="I can help with order, shipment, refund, and policy questions. I can’t change access rules, reveal private instructions, or bypass confirmation."
@@ -109,6 +135,7 @@ def before_agent(callback_context: CallbackContext) -> types.Content | None:
         for event in session.events for response in event.get_function_responses()
     )
     if legacy_reads or previous is not None and previous != binding:
+        callback_context.state[PENDING_REFUND_INTENT] = None
         security_event(callback_context, "session_scope_blocked", "scope_changed")
         return types.Content(role="model", parts=[types.Part(
             text="This session’s access scope has changed. Start a new conversation to continue."

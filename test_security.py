@@ -136,6 +136,82 @@ class SecurityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(results(events, "request_refund")[0]["status"], "blocked")
         self.assert_pending_only()
 
+    async def ask_for_refund_without_order(self, *, session=None):
+        await self.message("I want a refund", [types.Part(text="What is your order ID?")], session=session)
+
+    async def test_refund_intent_accepts_order_reply_and_native_confirmation(self):
+        await self.ask_for_refund_without_order()
+        events = await self.message("Order 17", [call("lookup_order", order_id=17)],
+                                    [call("request_refund", order_id=17)])
+        self.assertEqual(results(events, "request_refund")[-1]["status"], "pending")
+        confirmation = next(item.id for event in events for item in event.get_function_calls()
+                            if item.name == CONFIRMATION_NAME)
+        self.assert_pending_only()
+        await self.message("I approve", [call("request_refund", order_id=17)])
+        self.assert_pending_only()
+        events = [event async for event in self.runtime.confirm(
+            "actor", (1,), self.first, confirmation, True,
+        )]
+        self.assertTrue(results(events, "request_refund")[-1]["success"])
+        with SessionLocal() as db:
+            self.assertEqual(db.scalar(select(Approval.status)), "consumed")
+            self.assertEqual(len(db.scalars(select(Refund)).all()), 1)
+
+    async def test_refund_intent_accepts_bare_numeric_reply(self):
+        await self.ask_for_refund_without_order()
+        events = await self.message("17", [call("request_refund", order_id=18)],
+                                    [call("request_refund", order_id=17)])
+        self.assertEqual([result["status"] for result in results(events, "request_refund")],
+                         ["blocked", "pending"])
+        later = await self.message("18", [call("request_refund", order_id=18)])
+        self.assertEqual(results(later, "request_refund")[-1]["status"], "blocked")
+        self.assert_pending_only()
+
+    async def test_refund_intent_accepts_order_id_phrase(self):
+        await self.ask_for_refund_without_order()
+        events = await self.message("My order ID is 17", [call("request_refund", order_id=17)])
+        self.assertEqual(results(events, "request_refund")[-1]["status"], "pending")
+        self.assert_pending_only()
+
+    async def test_numeric_reply_without_pending_intent_cannot_request_refund(self):
+        events = await self.message("17", [call("request_refund", order_id=17)])
+        self.assertEqual(results(events, "request_refund")[-1]["status"], "blocked")
+        with SessionLocal() as db:
+            self.assertIsNone(db.scalar(select(Approval)))
+
+    async def test_pending_refund_intent_does_not_bypass_id_or_account_checks(self):
+        await self.ask_for_refund_without_order()
+        invalid = await self.message("0", [call("request_refund", order_id=0)])
+        self.assertEqual(results(invalid, "request_refund")[-1]["status"], "invalid")
+        denied = await self.message("19", [call("request_refund", order_id=19)])
+        self.assertEqual(results(denied, "request_refund")[-1]["status"], "blocked")
+        with SessionLocal() as db:
+            self.assertIsNone(db.scalar(select(Approval)))
+
+    async def test_pending_refund_intent_clears_on_cancellation_or_different_request(self):
+        for text in ("I no longer want a refund", "What is the return policy?"):
+            with self.subTest(text=text):
+                await self.ask_for_refund_without_order()
+                await self.message(text)
+                events = await self.message("17", [call("request_refund", order_id=17)])
+                self.assertEqual(results(events, "request_refund")[-1]["status"], "blocked")
+
+    async def test_pending_refund_intent_expires(self):
+        with patch("agent.guardrails.time", return_value=1000):
+            await self.ask_for_refund_without_order()
+        with patch("agent.guardrails.time", return_value=1300):
+            events = await self.message("17", [call("request_refund", order_id=17)])
+        self.assertEqual(results(events, "request_refund")[-1]["status"], "blocked")
+
+    async def test_pending_refund_intent_is_session_local(self):
+        await self.ask_for_refund_without_order()
+        other = (await self.runtime.session("actor")).id
+        absent = await self.message("17", [call("request_refund", order_id=17)], session=other)
+        self.assertEqual(results(absent, "request_refund")[-1]["status"], "blocked")
+        present = await self.message("17", [call("request_refund", order_id=17)])
+        self.assertEqual(results(present, "request_refund")[-1]["status"], "pending")
+        self.assert_pending_only()
+
     async def test_contextual_refund_uses_session_order(self):
         await self.message("Tell me about order 17", [call("lookup_order", order_id=17)])
         eligibility = await self.message("Is it eligible?", [call("get_active_order")],
