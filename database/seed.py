@@ -1,39 +1,33 @@
 
 import random
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
+
+from sqlalchemy import text
 
 from database.db import SessionLocal
-from database.models import Account, Order, Shipment, Refund, Approval, AuditLog
-
-random.seed(42)
+from database.demo import ACCOUNT_PLAN, add_demo_notes, order_plan
+from database.models import Account, Order, Shipment, Refund, Approval, AuditLog, RefundOperation
 
 def seed_database():
     db = SessionLocal()
+    rng = random.Random(42)
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
 
     try:
-        # Clear existing data
-        db.query(AuditLog).delete()
-        db.query(Approval).delete()
-        db.query(Refund).delete()
-        db.query(Shipment).delete()
-        db.query(Order).delete()
-        db.query(Account).delete()
+        # Existing demo databases use the targeted date repair instead.
+        db.execute(text("BEGIN IMMEDIATE"))
+        RefundOperation.__table__.create(db.connection(), checkfirst=True)
+        for model in (Account, Order, Shipment, Refund, Approval, AuditLog, RefundOperation):
+            if db.query(model).first() is not None:
+                raise ValueError("Seeding requires an empty database. Use database.demo for date repair.")
 
         # -------------------------
         # 1. ACCOUNTS
         # -------------------------
 
         accounts = [
-            Account(name="Rahul Sharma", tier="premium", region="India"),
-            Account(name="Priya Mehta", tier="standard", region="India"),
-            Account(name="Amit Verma", tier="enterprise", region="India"),
-            Account(name="Sneha Das", tier="premium", region="India"),
-            Account(name="Arjun Patel", tier="standard", region="India"),
-            Account(name="Neha Gupta", tier="premium", region="India"),
-            Account(name="Rohan Singh", tier="standard", region="India"),
-            Account(name="Ananya Roy", tier="enterprise", region="India"),
-            Account(name="Karan Malhotra", tier="standard", region="India"),
-            Account(name="Ishita Bose", tier="premium", region="India"),
+            Account(name=name, tier=tier, region="India")
+            for name, tier in ACCOUNT_PLAN
         ]
 
         db.add_all(accounts)
@@ -43,34 +37,16 @@ def seed_database():
         # 2. ORDERS
         # -------------------------
 
-        products = [
-            "Laptop",
-            "Smartphone",
-            "Wireless Headphones",
-            "Mechanical Keyboard",
-            "Monitor",
-            "Smartwatch",
-            "Tablet",
-            "Gaming Mouse",
-        ]
-
         orders = []
 
-        for i in range(30):
-            account = random.choice(accounts)
-
+        for i, (account_index, product, amount, offset) in enumerate(order_plan(rng), 1):
+            # Keep policy-denial examples beyond both refund windows.
+            order_age = 41 + offset % 8 if i in (10, 22, 27) else 8 + offset % 5
             order = Order(
-                account_id=account.account_id,
-                product_name=random.choice(products),
-                amount=random.choice([
-                    2500000,
-                    7500000,
-                    15000000,
-                    4500000,
-                    12000000,
-                    8500000
-                ]),
-                order_date=datetime.utcnow() - timedelta(days=random.randint(1, 60)),
+                account_id=accounts[account_index].account_id,
+                product_name=product,
+                amount=amount,
+                order_date=now - timedelta(days=order_age),
                 status="delivered",
                 is_defective=False
             )
@@ -88,6 +64,7 @@ def seed_database():
 
         db.add_all(orders)
         db.flush()
+        add_demo_notes(db)
 
         # -------------------------
         # 3. SHIPMENTS
@@ -103,7 +80,7 @@ def seed_database():
                 delivered_at = None
             elif order.status == "delivered":
                 shipment_status = "delivered"
-                delivered_at = shipped_at + timedelta(days=random.randint(2, 5))
+                delivered_at = shipped_at + timedelta(days=rng.randint(2, 5))
             else:
                 shipment_status = "pending"
                 shipped_at = None
@@ -169,7 +146,7 @@ def seed_database():
                     order_id=order.order_id,
                     token_hash=f"approval-hash-{order.order_id}",
                     status="pending",
-                    expires_at=datetime.utcnow() + timedelta(hours=24)
+                    expires_at=now + timedelta(hours=24)
                 )
             )
 
@@ -189,11 +166,11 @@ def seed_database():
         ]
 
         for order in orders:
-            for _ in range(random.randint(1, 2)):
+            for _ in range(rng.randint(1, 2)):
                 db.add(
                     AuditLog(
                         order_id=order.order_id,
-                        action=random.choice(actions),
+                        action=rng.choice(actions),
                         details=f"Operation recorded for order {order.order_id}"
                     )
                 )

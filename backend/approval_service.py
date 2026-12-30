@@ -3,9 +3,10 @@ import secrets
 import hashlib
 from datetime import datetime, timedelta, timezone
 from sqlalchemy import select, update
+from sqlalchemy.orm import Session
 from database.db import SessionLocal
 from database.models import Approval
-from backend.models import ApprovalResult
+from backend.models import ApprovalResult, EligibilityResult
 from backend.eligibility import check_refund_eligibility
 
 APPROVAL_EXPIRY_MINUTES = 15
@@ -26,34 +27,35 @@ def request_approval(order_id: int) -> ApprovalResult:
             status="rejected"
         )
 
-    now = datetime.now(timezone.utc)
-    expires_at = now + timedelta(
-        minutes=APPROVAL_EXPIRY_MINUTES
-    )
-
-    token = f"{order_id}.{eligibility.refund_amount}.{secrets.token_urlsafe(32)}"
-
     with SessionLocal.begin() as db:
-        approval = Approval(
-            order_id=order_id,
-            token_hash=hash_token(token),
-            status="pending",
-            expires_at=expires_at
-        )
+        return create_pending_approval(db, eligibility)
 
-        db.add(approval)
-        db.flush()
 
-        return ApprovalResult(
-            success=True,
-            message="Human approval required",
-            order_id=order_id,
-            approval_id=approval.approval_id,
-            approval_token=token,
-            refund_amount=eligibility.refund_amount,
-            status="pending",
-            expires_at=expires_at.isoformat()
-        )
+def create_pending_approval(db: Session, eligibility: EligibilityResult) -> ApprovalResult:
+    if not eligibility.eligible or eligibility.refund_amount <= 0:
+        raise ValueError("A positive eligible refund is required")
+
+    order_id = eligibility.order_id
+    expires_at = datetime.now(timezone.utc) + timedelta(minutes=APPROVAL_EXPIRY_MINUTES)
+    token = f"{order_id}.{eligibility.refund_amount}.{secrets.token_urlsafe(32)}"
+    approval = Approval(
+        order_id=order_id,
+        token_hash=hash_token(token),
+        status="pending",
+        expires_at=expires_at,
+    )
+    db.add(approval)
+    db.flush()
+    return ApprovalResult(
+        success=True,
+        message="Human approval required",
+        order_id=order_id,
+        approval_id=approval.approval_id,
+        approval_token=token,
+        refund_amount=eligibility.refund_amount,
+        status="pending",
+        expires_at=expires_at.isoformat(),
+    )
 
 
 def confirm_approval(token: str, approved: bool) -> bool:
@@ -69,6 +71,7 @@ def confirm_approval(token: str, approved: bool) -> bool:
                 Approval.expires_at > now
             )
             .values(status=new_status)
+            .execution_options(synchronize_session=False)
         )
 
         return result.rowcount == 1

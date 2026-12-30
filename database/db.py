@@ -1,8 +1,10 @@
 
-from sqlalchemy import create_engine
+import os
+
+from sqlalchemy import URL, create_engine
 from sqlalchemy.orm import declarative_base, sessionmaker
 
-DATABASE_URL = "sqlite:///opsledger.db"
+DATABASE_URL = URL.create("sqlite", database=os.getenv("OPSLEDGER_DB_PATH") or "opsledger.db")
 
 engine = create_engine(
     DATABASE_URL,

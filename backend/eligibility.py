@@ -1,30 +1,26 @@
 
 from datetime import datetime, timezone, date
-from sqlalchemy import select
+from sqlalchemy import inspect, select
 from database.db import SessionLocal
-from database.models import Account, Order, Shipment, Refund
+from database.models import Account, ChaosOperation, DemoReplacementShipment, Order, Shipment, Refund
 from backend.models import EligibilityResult
 from contextlib import nullcontext
 from sqlalchemy.orm import Session
 
 STANDARD_REFUND_WINDOW = 14
 ENTERPRISE_REFUND_WINDOW = 30
-DEFECTIVE_REFUND_WINDOW = 30
 RESTOCKING_FEE_PERCENT = 10
 ADDENDUM_DATE = date(2026, 12, 15)
 
 
-def get_refund_window(tier: str, is_defective: bool, policy_date: date):
-    if is_defective and policy_date >= ADDENDUM_DATE:
-        return DEFECTIVE_REFUND_WINDOW
-
+def get_refund_window(tier: str) -> int:
     if tier.lower() == "enterprise":
         return ENTERPRISE_REFUND_WINDOW
 
     return STANDARD_REFUND_WINDOW
 
 
-def calculate_refund(amount: int, is_defective: bool):
+def calculate_refund(amount: int, is_defective: bool) -> tuple[int, int]:
     if is_defective:
         return amount, 0
 
@@ -36,6 +32,15 @@ def calculate_refund(amount: int, is_defective: bool):
 
 def calculate_days_elapsed(start_date: datetime, now: datetime):
     return (now.date() - start_date.date()).days
+
+
+def requires_shipment_review(db: Session, order_id: int) -> bool:
+    if not inspect(db.connection()).has_table(DemoReplacementShipment.__tablename__):
+        return False
+    return db.scalar(select(DemoReplacementShipment.operation_id).join(ChaosOperation).where(
+        DemoReplacementShipment.order_id == order_id, DemoReplacementShipment.status == "cancelled",
+        ChaosOperation.refund_status == "escalated",
+    ).limit(1)) is not None
 
 
 def check_refund_eligibility(
@@ -69,7 +74,15 @@ def check_refund_eligibility(
             return EligibilityResult(
                 order_id=order_id,
                 eligible=False,
-                reason="Order is under fraud hold"
+                reason="Escalate for manual review: order is under fraud hold",
+                citations=["[fraud_escalation.md, Section 1: Suspicious Activity]",
+                           "[fraud_escalation.md, Section 2: Refund Restrictions]"],
+            )
+
+        if requires_shipment_review(db, order_id):
+            return EligibilityResult(
+                order_id=order_id, eligible=False,
+                reason="Shipment cancellation requires manual review before refund",
             )
 
         existing_refunds = db.scalars(
@@ -90,6 +103,13 @@ def check_refund_eligibility(
             select(Shipment).where(Shipment.order_id == order_id)
         )
 
+        if shipment is not None and shipment.status.lower() == "lost":
+            return EligibilityResult(
+                order_id=order_id, eligible=False,
+                reason="Escalate for manual review: shipment is marked lost",
+                citations=["[shipping_policy.md, Section 3: Lost Shipments]"],
+            )
+
         if shipment is None or shipment.delivered_at is None:
             return EligibilityResult(
                 order_id=order_id,
@@ -101,22 +121,16 @@ def check_refund_eligibility(
             shipment.delivered_at, now
         )
 
-        refund_window = get_refund_window(
-            account.tier,
-            order.is_defective,
-            now.date()
-        )
-
-        citations = []
-
-        if order.is_defective and now.date() >= ADDENDUM_DATE:
-            citations.append("policy_addendum.md")
-
-        elif account.tier.lower() == "enterprise":
-            citations.append("account_tiers.md")
-
-        else:
-            citations.append("refund_policy.md - Section 1")
+        tier = account.tier.lower()
+        tier_sections = {"standard": "1: Standard", "premium": "2: Premium", "enterprise": "3: Enterprise"}
+        if tier not in tier_sections:
+            return EligibilityResult(
+                order_id=order_id, eligible=False,
+                reason="Escalate for manual review: account tier is not supported by the policy evidence",
+                citations=["[account_tiers.md, Section 4: Account Verification]"],
+            )
+        refund_window = get_refund_window(tier)
+        citations = [f"[account_tiers.md, Section {tier_sections[tier]}]"]
 
         if days_elapsed < 0 or days_elapsed > refund_window:
             return EligibilityResult(
@@ -135,9 +149,11 @@ def check_refund_eligibility(
         )
 
         if order.is_defective:
-            citations.append("warranty_policy.md - Section 3")
+            citations.append("[warranty_policy.md, Section 3: Restocking Fee Exception]")
+            if now.date() >= ADDENDUM_DATE:
+                citations.append("[policy_addendum.md, Section 2: Defective Product Fee Exception]")
         else:
-            citations.append("refund_policy.md - Section 2")
+            citations.append("[refund_policy.md, Section 2: Restocking Fee]")
 
         return EligibilityResult(
             order_id=order_id,

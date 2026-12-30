@@ -1,8 +1,13 @@
+from contextlib import nullcontext
+
+from sqlalchemy import inspect
+from sqlalchemy.orm import Session
 
 from database.db import SessionLocal
 from database.models import (
     Account,
     Order,
+    OrderNote,
     Shipment,
     Refund,
     Approval,
@@ -24,10 +29,8 @@ def order_to_dict(order):
 
 #order details
 
-def get_order_details(order_id):
-    db = SessionLocal()
-
-    try:
+def get_order_details(order_id, *, session: Session | None = None):
+    with (SessionLocal() if session is None else nullcontext(session)) as db:
         order = db.query(Order).filter(
             Order.order_id == order_id
         ).first()
@@ -47,6 +50,10 @@ def get_order_details(order_id):
 
         result["customer"] = account.name if account else None
         result["customer_tier"] = account.tier if account else None
+        if inspect(db.connection()).has_table(OrderNote.__tablename__):
+            note = db.get(OrderNote, order_id)
+            if note is not None:
+                result["customer_notes"] = note.customer_notes
 
         result["shipment"] = None
 
@@ -66,15 +73,11 @@ def get_order_details(order_id):
 
         return result
 
-    finally:
-        db.close()
 
 #account details
 
-def get_account_details(account_id):
-    db = SessionLocal()
-
-    try:
+def get_account_details(account_id, *, session: Session | None = None):
+    with (SessionLocal() if session is None else nullcontext(session)) as db:
         account = db.query(Account).filter(
             Account.account_id == account_id
         ).first()
@@ -89,16 +92,11 @@ def get_account_details(account_id):
             "region": account.region
         }
 
-    finally:
-        db.close()
-
 
 #get shipment status
 
-def get_shipment_status(order_id):
-    db = SessionLocal()
-
-    try:
+def get_shipment_status(order_id, *, session: Session | None = None):
+    with (SessionLocal() if session is None else nullcontext(session)) as db:
         shipment = db.query(Shipment).filter(
             Shipment.order_id == order_id
         ).first()
@@ -120,15 +118,11 @@ def get_shipment_status(order_id):
             )
         }
 
-    finally:
-        db.close()
 
 #get refund details
 
-def get_refund_details(order_id):
-    db = SessionLocal()
-
-    try:
+def get_refund_details(order_id, *, session: Session | None = None):
+    with (SessionLocal() if session is None else nullcontext(session)) as db:
         refunds = db.query(Refund).filter(
             Refund.order_id == order_id
         ).all()
@@ -153,8 +147,6 @@ def get_refund_details(order_id):
             ]
         }
 
-    finally:
-        db.close()
 
 #get pending approvals
 
@@ -182,10 +174,8 @@ def get_pending_approvals():
 
 #order history
 
-def get_order_history(account_id):
-    db = SessionLocal()
-
-    try:
+def get_order_history(account_id, *, session: Session | None = None):
+    with (SessionLocal() if session is None else nullcontext(session)) as db:
         orders = db.query(Order).filter(
             Order.account_id == account_id
         ).all()
@@ -194,6 +184,3 @@ def get_order_history(account_id):
             order_to_dict(order)
             for order in orders
         ]
-
-    finally:
-        db.close()
