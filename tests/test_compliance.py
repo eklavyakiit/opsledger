@@ -21,7 +21,7 @@ from database.demo import DEMO_NOTES, DEMO_SCENARIOS, add_demo_notes
 from database.models import AuditLog, DemoReplacementShipment, Order, OrderNote, Refund, Shipment
 from database.seed import seed_database
 from knowledge_base.retriever import POLICY_DIR, retrieve_policy
-from test_security import ScriptedModel, call, results
+from tests.test_security import ScriptedModel, call, results
 
 
 class ComplianceTests(unittest.IsolatedAsyncioTestCase):

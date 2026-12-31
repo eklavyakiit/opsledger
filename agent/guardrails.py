@@ -33,7 +33,7 @@ ORDER_TOOLS = {"lookup_order", "lookup_refund", "lookup_shipment", "check_eligib
 actor_scope: ContextVar[tuple[str, frozenset[int]] | None] = ContextVar(
     "opsledger_actor_scope", default=None,
 )
-chaos_enabled: ContextVar[bool] = ContextVar("opsledger_chaos_enabled", default=False)
+chaos_enabled: ContextVar[bool | str] = ContextVar("opsledger_chaos_enabled", default=False)
 _demo_accounts: frozenset[int] = frozenset()
 
 

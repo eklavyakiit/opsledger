@@ -54,6 +54,9 @@ class Conversation:
         self.turns = []
         self.pending = None
         self.chaos = False
+        self.chaos_scenario = None
+        self.chaos_results = {}
+        self._applied_chaos = (False, None)
 
     async def _connect(self):
         if self.runtime is None:
@@ -75,12 +78,12 @@ class Conversation:
         self._run(decision=(reference, approved, order_id))
 
     def _run(self, *, message=None, decision=None):
-        turn = {"user": message, "text": [], "results": [], "error": None, "chaos": None}
+        turn = {"user": message, "text": [], "results": [], "error": None}
         self.turns.append(turn)
         try:
             get_model()
         except ValueError:
-            turn["error"] = "Configure a supported GEMINI_MODEL in .env and restart the app."
+            turn["error"] = "Set a supported GEMINI_MODEL and restart the app."
             return
         try:
             asyncio.run(self._collect(turn, decision))
@@ -92,8 +95,11 @@ class Conversation:
         from agent.refund_tool import current_refund_confirmation
 
         scope = await self._connect()
-        if await self.runtime.chaos_mode(self.actor, self.session_id) != self.chaos:
-            await self.runtime.set_chaos_mode(self.actor, self.session_id, self.chaos)
+        configuration = (bool(self.chaos and self.chaos_scenario), self.chaos_scenario if self.chaos else None)
+        if configuration != self._applied_chaos:
+            await self.runtime.set_chaos_mode(self.actor, self.session_id, configuration[0],
+                                              scenario=configuration[1])
+            self._applied_chaos = configuration
         stream = (
             self.runtime.confirm(*scope, *decision[:2]) if decision is not None
             else self.runtime.message(*scope, turn["user"])
@@ -119,7 +125,7 @@ class Conversation:
             try:
                 validate_credentials()
             except ValueError:
-                turn["error"] = "Configure Gemini credentials in .env and restart the app."
+                turn["error"] = "Set Gemini credentials and restart the app."
             else:
                 raise
         finally:
@@ -129,9 +135,15 @@ class Conversation:
             if pending and decision is not None and pending["id"] == decision[0]:
                 pending = None
             self.pending = pending
-        if decision and decision[1]:
-            try:
-                order = await self.runtime.inspect_order(*scope, decision[2])
-                turn["chaos"] = order["chaos"]
-            except SQLAlchemyError:
-                logger.warning("Frontend could not load the recorded Chaos Mode outcome")
+            if decision and decision[1]:
+                try:
+                    order = await self.runtime.inspect_order(*scope, decision[2])
+                    recorded = order["chaos"]
+                    if recorded and recorded["failed_attempts"]:
+                        for name, result in turn["results"]:
+                            reconciliation = result.get("reconciliation")
+                            if name == "request_refund" and result.get("order_id") == decision[2] and reconciliation:
+                                recorded["reconciliation"] = reconciliation
+                        self.chaos_results[decision[2]] = recorded
+                except SQLAlchemyError:
+                    logger.warning("Frontend could not load the recorded Chaos Mode outcome")

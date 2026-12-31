@@ -315,7 +315,7 @@ Two modes are supported:
 uv run python -m evals.runner --mock
 uv run python -m evals.runner --mock --case B01
 uv run python -m evals.runner --dry-run
-uv run python -m unittest -q test_security test_compliance test_remediation test_config test_local_demo
+uv run python -m unittest discover -q -s tests -t .
 
 # Live Gemini: requires credentials and quota
 uv run python -m evals.runner
@@ -439,15 +439,15 @@ uv run streamlit run app.py
 
 Open `http://127.0.0.1:8501`.
 
-1. Review the **Demo references** on the assistant home screen. Select **Open demo guide** for the full order lists and copyable prompts. Submit a tracking or policy prompt in chat, then expand **Policy evidence** to see the source excerpts.
+1. Expand **Demo references** in **Assistant** for the current order lists and copyable prompts. Submit a tracking or policy prompt, then expand **Policy evidence** to see the source excerpts.
 2. Ask “I want a refund.” Give a currently eligible order ID from the guide when asked. Review the quote and select **Approve Refund** or **Reject** on the confirmation card.
-3. Start a new session, enable **Chaos Mode**, and copy a prompt from **Failure recovery** for an eligible fixture. After approval, review the recorded outcome and look for the matching events under **Audit Logs**.
-4. Open **Policy Library** to search and inspect the source documents. Use **New Session** to clear the conversation and disable Chaos Mode for the new session.
+3. In **Chaos Lab**, enable fault injection and select a scenario. Copy the prompt for the eligible fixture and submit it in **Assistant**. After approval, return to **Chaos Lab** for recorded attempts and outcomes, or open **Audit Trail** for session activity and synthetic seed events. Changing or resetting the fault affects new quotes. Existing quotes retain their original configuration.
+4. Open **Policy Library** from the sidebar to search and inspect the source documents. Use **New Session** to clear the conversation and return to **Assistant** with fault injection disabled.
 
 Run the offline frontend checks with a scripted model, real ADK confirmations and temporary SQLite databases.
 
 ```powershell
-uv run --locked python -m unittest -q test_frontend
+uv run --locked python -m unittest -q tests.test_frontend
 ```
 
 ### 10.2 Native ADK Web demo
@@ -472,11 +472,47 @@ For fault simulation and the application runtime API, see [REFUND_WORKFLOW.md](R
 
 ## 11. Deployment architecture and operational boundaries
 
-The frontend is a loopback-only synthetic demo without user authentication. Browser sessions have independent conversation and approval controls. A reload or process restart can discard in-memory chat state, while the SQLite refund and audit history persists across sessions. Several browser sessions can change the same demo orders.
+The frontend is an unauthenticated synthetic demo. Local Streamlit binds to loopback by default. On Render, the demo is accessible at the service's public URL. Browser sessions have independent conversation and approval controls, but visitors share the SQLite database and can change the same demo orders. Only use synthetic data. Visitors can consume the configured Gemini API quota.
+
+### 11.1 Deploy on Render
+
+1. Publish the repository changes to a branch accessible to Render. In the Render Dashboard, select **New → Blueprint**, connect the repository, and select the branch containing the root `render.yaml`.
+2. Enter `GOOGLE_API_KEY` when prompted. Apply the Blueprint to create a single free Python Web Service. Render installs uv automatically because the repository root contains `uv.lock`. In the service's **Environment** settings, set `OPSLEDGER_REFUND_CURRENCY=XXX` and `OPSLEDGER_REFUND_SCALE=0` to enable synthetic refunds and Chaos Lab execution in stored units.
+3. Open the service URL after deployment. In **Assistant**, expand **Demo references** to check for seeded orders, and open **Policy Library** from the sidebar to check the bundled policies. A live chat prompt uses the configured Gemini API key.
+
+Build command
+
+```sh
+uv sync --frozen --no-dev
+```
+
+Start command
+
+```sh
+.venv/bin/python -m database.seed --if-empty && exec .venv/bin/python -m streamlit run app.py --server.address=0.0.0.0 --server.port="$PORT" --server.headless=true
+```
+
+At service startup, SQLite creates missing tables and loads the synthetic dataset if every application table is empty. If records already exist, startup preserves them. Evaluation scripts run only when invoked explicitly.
+
+| Variable | Render configuration |
+|---|---|
+| `GOOGLE_API_KEY` | Required secret for live chat. Enter it in Render. Keep keys and local `.env` files out of Git. |
+| `GEMINI_MODEL` | Required for live chat. The Blueprint sets `gemini-3.5-flash-lite`. Use a supported Gemini model available to your API key. |
+| `GOOGLE_GENAI_USE_ENTERPRISE` | The Blueprint sets `0` for the Gemini Developer API. |
+| `PYTHON_VERSION`, `UV_VERSION` | The Blueprint pins Python `3.13.9` and uv `0.13.10`. |
+| `PORT` | Supplied by Render. |
+| `OPSLEDGER_DB_PATH` | Optional. Defaults to `opsledger.db` in the service working directory. A custom path must have a writable parent directory. |
+| `OPSLEDGER_REFUND_CURRENCY`, `OPSLEDGER_REFUND_SCALE` | Required for refund quotes and either Chaos Lab scenario. Use `XXX` and `0` for the synthetic seed's exact stored units. |
+
+Free services spin down after 15 minutes without inbound traffic. The next visit can take about a minute to start. Render's free filesystem is ephemeral and has no persistent disk. Spin-downs, restarts, and redeploys can discard SQLite changes, including refunds and audit records. The next startup seeds a fresh database if the file is gone. Chat and pending confirmation state are held in memory.
+
+See [Render Blueprints](https://render.com/docs/infrastructure-as-code), [Render's uv support](https://render.com/docs/uv-version), and [free service limits](https://render.com/docs/free).
+
+### 11.2 Operational boundaries
 
 OpsLedger exposes an application runtime for multi-turn chat, scoped account access, native approval controls, Chaos Mode and current order and refund inspection. The interface consumes structured backend outcomes rather than implementing financial rules itself.
 
-Deployment configuration separates credentials from source code, uses isolated synthetic data and derives account permissions from trusted server-side context. Visitor sessions and financial state should remain isolated. Production extensions would require authenticated identities, durable session storage, real payment and fulfillment integrations, and operational monitoring.
+Deployment configuration separates credentials from source code and derives account permissions from trusted server-side context. A production deployment would require authenticated identities, financial data isolation, durable session storage, real payment and fulfillment integrations, and operational monitoring.
 
 The current evaluation evidence covers synthetic operational workflows and SQLite transactions. It does not establish production throughput, latency or universal prompt injection resistance. Refunds and shipment changes in the demo represent database state transitions rather than real financial or carrier transactions.
 

@@ -1,14 +1,15 @@
 
+import argparse
 import random
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import text
 
-from database.db import SessionLocal
+from database.db import Base, SessionLocal
 from database.demo import ACCOUNT_PLAN, add_demo_notes, order_plan
 from database.models import Account, Order, Shipment, Refund, Approval, AuditLog, RefundOperation
 
-def seed_database():
+def seed_database(*, if_empty: bool = False):
     db = SessionLocal()
     rng = random.Random(42)
     now = datetime.now(timezone.utc).replace(tzinfo=None)
@@ -16,9 +17,19 @@ def seed_database():
     try:
         # Existing demo databases use the targeted date repair instead.
         db.execute(text("BEGIN IMMEDIATE"))
-        RefundOperation.__table__.create(db.connection(), checkfirst=True)
-        for model in (Account, Order, Shipment, Refund, Approval, AuditLog, RefundOperation):
-            if db.query(model).first() is not None:
+        if if_empty:
+            Base.metadata.create_all(bind=db.connection())
+            tables = Base.metadata.sorted_tables
+        else:
+            RefundOperation.__table__.create(db.connection(), checkfirst=True)
+            tables = [model.__table__ for model in (
+                Account, Order, Shipment, Refund, Approval, AuditLog, RefundOperation
+            )]
+        for table in tables:
+            if db.execute(table.select().limit(1)).first() is not None:
+                if if_empty:
+                    db.commit()
+                    return
                 raise ValueError("Seeding requires an empty database. Use database.demo for date repair.")
 
         # -------------------------
@@ -195,4 +206,7 @@ def seed_database():
 
 
 if __name__ == "__main__":
-    seed_database()
+    parser = argparse.ArgumentParser(description="Seed the synthetic OpsLedger database.")
+    parser.add_argument("--if-empty", action="store_true",
+                        help="Create missing tables and seed only if all tables are empty.")
+    seed_database(if_empty=parser.parse_args().if_empty)

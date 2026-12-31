@@ -111,11 +111,15 @@ async def request_refund(order_id: int, tool_context: ToolContext) -> dict:
         target = targets[0] if targets else turn["initial_order"]
         if target != order_id:
             return outcome(request, "blocked", "Specify the order ID for this refund request")
+    chaos = chaos_enabled.get()
+    fixed_fault = FIXED_CHAOS.get(order_id, "")
+    simulation = fixed_fault if chaos is True or chaos == fixed_fault else ""
+    if local and actor_scope.get() is None:
+        simulation = os.getenv("OPSLEDGER_REFUND_SIMULATION", "")
     response = await run_workflow(
         request, None if confirmation is None else confirmation.confirmed,
         budget(tool_context)["deadline"],
-        FIXED_CHAOS.get(order_id, "") if chaos_enabled.get() else
-        os.getenv("OPSLEDGER_REFUND_SIMULATION", "") if local and actor_scope.get() is None else "",
+        simulation,
     )
     if response.get("status") == "pending":
         details = response["details"]

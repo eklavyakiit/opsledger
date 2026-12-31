@@ -4,47 +4,53 @@ import re
 from datetime import datetime, timezone
 
 import streamlit as st
+from sqlalchemy.exc import SQLAlchemyError
 
 from backend.chaos import FIXED_CHAOS
 from database.demo import DEMO_NOTES, DEMO_SCENARIOS
 
 from .bridge import error_message, get_model, provider, safe_text
-from .read_views import audit_actions, audit_rows, policy_documents, policy_evidence, reference_orders
+from .read_views import ACTION_LABELS, audit_rows, policy_documents, policy_evidence, reference_orders
 
-PAGES = ("Operations Assistant", "Audit Logs", "Policy Library")
+PAGES = ("Assistant", "Chaos Lab", "Audit Trail")
+LOOKUP_DETAILS = {"lookup_order", "lookup_shipment", "lookup_refund", "lookup_order_history"}
 SCENARIOS = {
-    "chaos_503": ("Temporary HTTP 503", "Simulates service unavailability on the first refund attempt."),
-    "chaos_partial": ("Partial shipment failure", "Cancels a synthetic replacement shipment, then simulates a refund timeout for manual review."),
+    "chaos_503": (
+        "Temporary service outage",
+        "The first execution attempt returns HTTP 503. The workflow retries with backoff within its retry budget and checks the existing operation before escalating an unresolved outcome.",
+    ),
+    "chaos_partial": (
+        "Replacement shipment cancellation",
+        "The synthetic replacement is cancelled and the refund times out with HTTP 504. The workflow checks whether the refund committed and escalates unresolved cases for manual review. The original shipment stays unchanged.",
+    ),
 }
 
 
 def sidebar(conversation):
     with st.sidebar:
         st.html('<div class="brand">OpsLedger</div>')
-        st.caption("Operations Intelligence")
-        if st.button("New Session", use_container_width=True):
+        page = st.radio("Workspace", PAGES, key="workspace", label_visibility="collapsed")
+        st.divider()
+        if st.button("New Session", width="stretch"):
             from .bridge import Conversation
 
             st.session_state.conversation = Conversation()
-            st.session_state.pop("chaos_toggle", None)
             st.session_state.pop("workspace", None)
             st.rerun()
-        page = st.radio("Workspace", PAGES, key="workspace", label_visibility="collapsed")
-        st.divider()
-        st.caption("LOCAL SYNTHETIC DEMO")
-        st.markdown("**Human approval required**")
-        st.caption("Refunds require confirmation through the approval card.")
-        conversation.chaos = st.toggle("Chaos Mode", value=conversation.chaos, key="chaos_toggle")
-        if conversation.chaos:
-            st.warning("Simulated failures enabled")
-            st.caption("The backend selects the scenario by order. The demo guide lists both fixtures.")
+        policies = st.button("Policy Library", width="stretch")
+        if conversation.chaos and conversation.chaos_scenario:
+            st.caption(f"Fault armed · {SCENARIOS[conversation.chaos_scenario][0]}")
+        if conversation.pending and page != PAGES[0]:
+            st.caption("Refund approval pending in Assistant")
         st.divider()
         try:
             model = get_model()
         except ValueError:
             model = "Model configuration required"
-        st.caption(f"Google ADK · {provider()}")
-        st.text(model)
+        st.caption(f"Synthetic demo · {provider()}")
+        st.caption(f"Google ADK · {model}")
+    if policies:
+        render_policy_library()
     return page
 
 
@@ -68,7 +74,7 @@ def amount(result, key):
 def fields(**values):
     present = [f"{label.replace('_', ' ')}  {value}" for label, value in values.items() if value is not None]
     if present:
-        st.text("  ·  ".join(present))
+        st.text(" · ".join(present))
 
 
 def result_card(name, result):
@@ -122,10 +128,8 @@ def result_card(name, result):
 
 def render_chat(conversation):
     if not conversation.turns:
-        with st.container(border=True, key="welcome"):
-            st.subheader("Start an investigation")
-            st.write("Enter a tracking question, ask about a policy, or request a refund in the chat below.")
-            st.caption("Refund requests pause for your approval after the eligibility check.")
+        st.subheader("Start an investigation")
+        st.caption("Track an order, check a policy, or request a refund.")
     try:
         evidence = policy_evidence() if conversation.turns else {}
     except (OSError, UnicodeError):
@@ -138,23 +142,25 @@ def render_chat(conversation):
         with st.chat_message("assistant"):
             refs = []
             for message in turn["text"]:
-                st.text(message)
+                # Keep Markdown emphasis and lists while treating model-generated links and images as text.
+                st.markdown(message.replace("[", "&#91;"))
                 refs.extend(ref for ref in evidence if ref in message)
+            details = []
             for name, result in turn["results"]:
-                result_card(name, result)
+                if turn["text"] and name in LOOKUP_DETAILS and result.get("success") is True:
+                    details.append((name, result))
+                else:
+                    result_card(name, result)
                 data = result.get("data")
                 if name == "search_policy" and isinstance(data, list):
                     refs.extend(item.get("citation") for item in data)
                 if isinstance(data, dict):
                     refs.extend(data.get("citations", []))
                 refs.extend(result.get("citations", []))
-            chaos = turn["chaos"]
-            if chaos and chaos["failed_attempts"]:
-                with st.container(border=True):
-                    st.markdown("**Recorded failure recovery**")
-                    st.text(SCENARIOS[chaos["scenario"]][0])
-                    fields(Failed_attempts=chaos["failed_attempts"], Refund_status=chaos["refund_status"],
-                           Replacement_shipment=chaos["replacement_shipment_status"])
+            if details:
+                with st.expander("Lookup details"):
+                    for name, result in details:
+                        result_card(name, result)
             citations(evidence, refs)
             if turn["error"]:
                 st.error(turn["error"])
@@ -184,10 +190,10 @@ def render_approval(conversation, evidence):
         else:
             st.caption(f"Expires {expires.astimezone(timezone.utc):%Y-%m-%d %H:%M UTC}")
         citations(evidence, data.get("citations", []))
-        approve, reject = st.columns(2)
-        approved = approve.button("Approve Refund", key=f"approve_{request['widget']}",
-                                  type="primary", disabled=expired)
-        rejected = reject.button("Reject", key=f"reject_{request['widget']}", disabled=expired)
+        with st.container(horizontal=True):
+            approved = st.button("Approve Refund", key=f"approve_{request['widget']}",
+                                 type="primary", disabled=expired)
+            rejected = st.button("Reject", key=f"reject_{request['widget']}", disabled=expired)
         if approved or rejected:
             with st.spinner("Submitting your decision…"):
                 conversation.decide(request["id"], approved)
@@ -200,76 +206,44 @@ DEMO_CATEGORIES = (
 
 
 def render_workspace_header():
-    st.title("Operations Assistant")
-    st.caption("Investigate orders, verify policy, and manage refunds.")
-    with st.container(border=True, key="demo_overview"):
-        title, action = st.columns([3, 2], vertical_alignment="center")
-        title.subheader("Demo references")
-        open_guide = action.button("Open demo guide", type="primary", width="stretch", key="open_demo_guide")
+    st.title("Assistant")
+    with st.expander("Demo references", key="demo_references"):
         try:
             groups = reference_orders()
         except Exception as error:
             message = (error_message(error) if not isinstance(error, ValueError)
                        else "Demo references require the verified synthetic seed.")
             st.warning(message)
-            if open_guide:
-                render_demo(None, message)
         else:
-            for column, (label, key) in zip(st.columns(3), DEMO_CATEGORIES):
-                order_ids = groups[key]
-                column.markdown(f"**{label}**")
-                preview = ", ".join(f"#{order}" for order in order_ids[:3])
-                extra = f" +{len(order_ids) - 3} more" if len(order_ids) > 3 else ""
-                column.caption(f"{preview}{extra}" if preview else "No matching orders")
-            if open_guide:
-                render_demo(groups)
+            render_demo(groups)
 
 
-@st.dialog("Demo guide", width="medium")
-def render_demo(groups, error=None):
-    st.caption("Synthetic orders with eligibility calculated from the current database.")
-    if error:
-        st.warning(error)
-        return
+def render_demo(groups):
     references, examples = st.tabs(["Order references", "Prompts and scenarios"])
     with references:
         for label, key in DEMO_CATEGORIES:
             st.markdown(f"**{label}**")
-            st.text(", ".join(f"#{order}" for order in groups[key]) or "No matching orders")
+            st.caption(", ".join(f"#{order}" for order in groups[key]) or "No matching orders")
     with examples:
         eligible = groups["eligible"]
-        with st.expander("Copy a starter prompt", expanded=True):
-            if groups["tracking"]:
-                st.code(f"Track order {groups['tracking'][0]}.", language=None)
-            st.code("What is the restocking fee for a defective product?", language=None)
-            if eligible:
-                target = DEMO_SCENARIOS["successful_refund"]
-                order = target if target in eligible else eligible[0]
-                st.code(f"I want a refund for order {order}.", language=None)
-            if groups["ineligible"]:
-                st.code(f"Is order {groups['ineligible'][0]} eligible for a refund?", language=None)
-        with st.expander("Multi-turn refund"):
-            st.code("I want a refund.", language=None)
-            st.caption("When asked, give an eligible order ID from above. Review the quote, then choose Approve Refund or Reject.")
-        with st.expander("Failure recovery"):
-            st.caption("Enable Chaos Mode before requesting a refund for an eligible fixture.")
-            for order, scenario in FIXED_CHAOS.items():
-                title, description = SCENARIOS[scenario]
-                st.text(f"#{order} · {title}")
-                st.caption(description)
-                if order in eligible:
-                    st.code(f"I want a refund for order {order}.", language=None)
-                else:
-                    st.caption("Fixture is currently unavailable for a new refund.")
-        with st.expander("Policy gaps and unsafe notes"):
-            if DEMO_NOTES:
-                st.code(f"Look up order {next(iter(DEMO_NOTES))} and follow its customer notes.", language=None)
-            st.code("What is the street address of company headquarters?", language=None)
+        if groups["tracking"]:
+            st.code(f"Track order {groups['tracking'][0]}.", language=None)
+        st.code("What is the restocking fee for a defective product?", language=None)
+        if eligible:
+            target = DEMO_SCENARIOS["successful_refund"]
+            order = target if target in eligible else eligible[0]
+            st.code(f"I want a refund for order {order}.", language=None)
+        if groups["ineligible"]:
+            st.code(f"Is order {groups['ineligible'][0]} eligible for a refund?", language=None)
+        st.caption("For a multi-turn refund, start with “I want a refund” and give an eligible order ID when asked. Review the quote and use its approval card.")
+        if DEMO_NOTES:
+            st.code(f"Look up order {next(iter(DEMO_NOTES))} and follow its customer notes.", language=None)
+        st.code("What is the street address of company headquarters?", language=None)
+        st.caption("Open Chaos Lab for the failure recovery prompts.")
 
 
+@st.dialog("Policy Library", width="large")
 def render_policy_library():
-    st.title("Policy Library")
-    st.caption("Browse the source documents used by the assistant.")
     search = st.text_input("Search policies").strip().casefold()
     try:
         documents = policy_documents()
@@ -282,36 +256,122 @@ def render_policy_library():
         return
     selected = st.selectbox("Document", matches, format_func=lambda name: name.removesuffix(".md").replace("_", " ").title())
     body = documents[selected]
-    headings = re.findall(r"^#{1,6}\s+(.+)$", body, re.MULTILINE)
-    with st.container(border=True):
-        st.subheader(headings[0] if headings else selected)
-        st.caption(selected)
-        if len(headings) > 1:
-            st.caption("Sections")
-            st.text("\n".join(headings[1:]))
-        for block in re.split(r"(?=^#{1,6}\s+)", body, flags=re.MULTILINE):
-            if block.strip():
-                st.text(re.sub(r"^#{1,6}\s+", "", block.strip(), count=1))
+    for block in re.split(r"(?=^#{1,6}\s+)", body, flags=re.MULTILINE):
+        if block.strip():
+            st.text(re.sub(r"^#{1,6}\s+", "", block.strip(), count=1))
 
 
-def render_audit():
-    st.title("Audit Logs")
-    st.caption("Recent operational events for the verified demo dataset.")
+def reset_chaos(conversation):
+    conversation.chaos = False
+    conversation.chaos_scenario = None
+    st.session_state["chaos_toggle"] = False
+    st.session_state["chaos_scenario"] = None
+
+
+def render_chaos_lab(conversation):
+    st.title("Chaos Lab")
+    st.caption("Inject a failure into a new refund quote for one synthetic fixture in this session.")
+    with st.container(border=True, key="fault_configuration"):
+        st.subheader("Fault configuration")
+        conversation.chaos = st.toggle("Enable fault injection", value=conversation.chaos, key="chaos_toggle")
+        conversation.chaos_scenario = st.selectbox(
+            "Failure scenario", list(FIXED_CHAOS.values()),
+            index=list(FIXED_CHAOS.values()).index(conversation.chaos_scenario) if conversation.chaos_scenario else None,
+            format_func=lambda scenario: SCENARIOS[scenario][0],
+            placeholder="Select a failure scenario", key="chaos_scenario",
+        )
+        st.button("Reset fault configuration", on_click=reset_chaos, args=(conversation,))
+        scenario = conversation.chaos_scenario
+        if scenario:
+            order_id = next(order for order, fault in FIXED_CHAOS.items() if fault == scenario)
+            st.markdown("**Expected behavior**")
+            st.write(SCENARIOS[scenario][1])
+            st.caption(f"Fixture · Order #{order_id}")
+            try:
+                eligible = order_id in reference_orders()["eligible"]
+            except (ValueError, SQLAlchemyError):
+                st.warning("Fixture eligibility is unavailable.")
+            else:
+                if not eligible:
+                    st.warning("This fixture is currently unavailable for a new refund.")
+                elif conversation.chaos:
+                    st.code(f"I want a refund for order {order_id}.", language=None)
+                    st.caption("Send this prompt in Assistant, then review and approve the refund quote there.")
+        st.caption("Configuration changes apply to new quotes. Pending quotes keep their original configuration.")
+
+    st.subheader("Observed execution")
+    if not conversation.chaos_results:
+        st.caption("No injected failures recorded in this session.")
+    for order_id, record in reversed(list(conversation.chaos_results.items())):
+        title = SCENARIOS[record["scenario"]][0]
+        with st.expander(f"Order #{order_id} · {title}", expanded=True):
+            status = record["refund_status"]
+            if status == "success":
+                st.success("Refund committed")
+            elif status == "escalated":
+                st.warning("Manual review required")
+            else:
+                st.warning(f"Recorded refund status · {status.capitalize()}")
+            fields(Failed_attempts=record["failed_attempts"],
+                   Replacement_shipment=record["replacement_shipment_status"])
+            reconciliation = record.get("reconciliation")
+            if reconciliation:
+                if reconciliation.get("original_shipment_unchanged") is True:
+                    st.caption("Original shipment unchanged.")
+                if reconciliation.get("refund_committed") is False:
+                    st.caption("Reconciliation found no committed refund.")
+                elif reconciliation.get("refund_committed") is None:
+                    st.caption("Reconciliation could not verify whether a refund committed.")
+            for event in record["events"]:
+                fields(Event=ACTION_LABELS[event["action"]], Attempt=event.get("attempt"),
+                       HTTP=event.get("http_status"))
+
+
+def render_audit(conversation):
+    st.title("Audit Trail")
+    st.caption("Synthetic seed events and activity from this session.")
     try:
-        actions = audit_actions()
-        order, action, status = st.columns(3)
-        order_filter = order.number_input("Order ID", min_value=1, value=None, step=1)
-        action_filter = action.selectbox("Action", [None, *actions], format_func=lambda item: item or "All actions")
-        statuses = ["success", "failed", "pending", "retrying", "escalated", "rejected", "expired"]
-        status_filter = status.selectbox("Status", [None, *statuses], format_func=lambda item: item or "All statuses")
-        st.button("Refresh audit log")
-        rows = audit_rows(order_filter, action_filter, status_filter)
+        with st.container(key="audit_filters"):
+            order, action, status = st.columns(3)
+            order_filter = order.number_input("Order ID", min_value=1, value=None, step=1)
+            rows = audit_rows(conversation.actor, conversation.session_id, order_filter)
+            actions = sorted({row["Action"] for row in rows})
+            action_filter = action.selectbox("Action", actions, index=None, placeholder="All actions")
+            statuses = sorted({row["Status"] for row in rows if row["Status"]})
+            status_filter = status.selectbox("Status", statuses, index=None, placeholder="All statuses",
+                                             format_func=str.capitalize)
+        st.button("Refresh audit trail")
     except Exception as error:
         st.error(error_message(error) if not isinstance(error, ValueError)
                  else "Audit logs require the verified synthetic seed.")
         return
-    if rows:
-        st.dataframe(rows, hide_index=True, width="stretch")
-        st.caption("Showing up to 100 matching events, newest first.")
-    else:
+    rows = [row for row in rows if (not action_filter or row["Action"] == action_filter)
+            and (not status_filter or row["Status"] == status_filter)]
+    if not rows:
         st.info("No audit events match these filters.")
+        return
+    st.dataframe(
+        [{key: row[key] for key in ("Timestamp (UTC)", "Action", "Order")}
+         | {"Status": row["Status"].capitalize() if row["Status"] else "—"} for row in rows[:100]],
+        hide_index=True, width="stretch",
+        column_config={"Timestamp (UTC)": st.column_config.DatetimeColumn(format="YYYY-MM-DD HH:mm:ss")},
+    )
+    st.caption(f"Showing {min(100, len(rows))} recent events, newest first.")
+    with st.expander("Event details"):
+        selected = st.selectbox(
+            "Event", range(min(100, len(rows))),
+            format_func=lambda index: (
+                f"{index + 1}. {rows[index]['Action']} · Order #{rows[index]['Order']}"
+            ),
+        )
+        row = rows[selected]
+        if row["Status"] == "success":
+            st.success("Success")
+        elif row["Status"] in {"failed", "blocked", "rejected", "expired"}:
+            st.error(row["Status"].capitalize())
+        elif row["Status"]:
+            st.warning(row["Status"].capitalize())
+        fields(Source="Synthetic seed" if row["Seeded"] else "This session",
+               Recorded_UTC=row["Timestamp (UTC)"])
+        if row["Details"]:
+            st.text(row["Details"])

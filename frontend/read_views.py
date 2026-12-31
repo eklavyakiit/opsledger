@@ -7,7 +7,7 @@ from sqlalchemy import select
 from backend.eligibility import check_refund_eligibility
 from database.db import SessionLocal
 from database.demo import demo_accounts
-from database.models import AuditLog, Order, Refund, Shipment
+from database.models import AuditLog, Order, Refund, RefundOperation, Shipment
 from knowledge_base.retriever import POLICY_DIR, load_policies
 
 
@@ -49,53 +49,84 @@ def policy_evidence():
     }
 
 
-def audit_actions():
-    with SessionLocal() as db:
-        accounts = demo_accounts(db, local_only=False)
-        orders = select(Order.order_id).where(Order.account_id.in_(accounts))
-        return db.scalars(select(AuditLog.action).where(AuditLog.order_id.in_(orders))
-                          .distinct().order_by(AuditLog.action)).all()
+SEED_ACTIONS = {
+    "order_created", "payment_confirmed", "shipment_created",
+    "refund_requested", "refund_processed", "approval_requested",
+}
+ACTION_LABELS = {
+    **{action: action.replace("_", " ").capitalize() for action in SEED_ACTIONS},
+    "refund_approval_requested": "Refund approval requested",
+    "refund_approval_approved": "Refund approved",
+    "refund_approval_rejected": "Refund rejected",
+    "refund_approval_expired": "Refund approval expired",
+    "refund_approval_invalidated": "Refund approval invalidated",
+    "refund_authorization_blocked": "Refund authorization blocked",
+    "refund_confirmation_blocked": "Refund confirmation blocked",
+    "refund_eligibility_checked": "Refund eligibility checked",
+    "refund_execution_attempt": "Refund execution attempt",
+    "refund_execution_finished": "Refund execution finished",
+    "refund_attempt_interrupted": "Refund attempt interrupted",
+    "refund_retry_exhausted": "Refund retry budget exhausted",
+    "refund_executed": "Refund committed",
+    "refund_replayed": "Existing refund replayed",
+    "refund_escalated": "Refund escalated for review",
+    "chaos_refund_unavailable": "Refund service unavailable",
+    "chaos_shipment_cancelled_refund_timed_out": "Replacement cancelled and refund timed out",
+}
+ACTION_STATUSES = {
+    "refund_approval_requested": "pending", "refund_approval_approved": "approved",
+    "refund_approval_rejected": "rejected", "refund_approval_expired": "expired",
+    "refund_approval_invalidated": "blocked", "refund_authorization_blocked": "blocked",
+    "refund_confirmation_blocked": "blocked", "refund_executed": "success",
+    "refund_attempt_interrupted": "failed", "refund_retry_exhausted": "failed",
+    "refund_escalated": "escalated",
+}
 
 
-def audit_rows(order_id=None, action=None, status=None):
+def audit_rows(actor_id, session_id, order_id=None):
     with SessionLocal() as db:
         accounts = demo_accounts(db, local_only=False)
         orders = select(Order.order_id).where(Order.account_id.in_(accounts))
         query = select(AuditLog).where(AuditLog.order_id.in_(orders))
         if order_id is not None:
             query = query.where(AuditLog.order_id == order_id)
-        if action:
-            query = query.where(AuditLog.action == action)
+        operations = set(db.scalars(select(RefundOperation.operation_id).where(
+            RefundOperation.app_name == "opsledger", RefundOperation.actor_id == actor_id,
+            RefundOperation.session_id == session_id,
+        ))) if session_id else set()
         rows = []
-        for log in db.scalars(query.order_by(AuditLog.timestamp.desc(), AuditLog.log_id.desc())):
+        query = query.where(AuditLog.action.in_(ACTION_LABELS))
+        for log in db.scalars(query.order_by(AuditLog.timestamp.desc(), AuditLog.log_id.desc())
+                              .execution_options(yield_per=100)):
             try:
                 details = json.loads(log.details or "{}")
             except (ValueError, TypeError):
                 details = {}
             if not isinstance(details, dict):
                 details = {}
-            result = details.get("refund_status") or details.get("status")
-            if result not in ("pending", "success", "retrying", "escalated", "rejected", "expired", "failed"):
-                result = "success" if details.get("success") is True else (
-                    "failed" if details.get("success") is False else None
-                )
-            if status and status != result:
+            seeded = (log.action in SEED_ACTIONS
+                      and log.details == f"Operation recorded for order {log.order_id}")
+            owned_operation = details.get("idempotency_key")
+            own_commit = isinstance(owned_operation, str) and owned_operation in operations
+            if not seeded and not own_commit and (not session_id or details.get("session_id") != session_id):
                 continue
-            operation = details.get("operation_id")
-            correlation = operation if (
-                isinstance(operation, str) and len(operation) == 32
-                and all(char in "0123456789abcdef" for char in operation)
-            ) else None
+            result = ACTION_STATUSES.get(log.action)
+            if details.get("refund_status") in ("retrying", "escalated"):
+                result = details["refund_status"]
+            elif type(details.get("success")) is bool:
+                result = "success" if details["success"] else "failed"
             fields = [
                 f"{label} {details[key]}" for key, label in (("attempt", "Attempt"), ("http_status", "HTTP"))
                 if type(details.get(key)) is int
             ]
             if type(details.get("eligible")) is bool:
                 fields.append("Eligible" if details["eligible"] else "Ineligible")
+            if details.get("replacement_shipment_status") == "cancelled":
+                fields.append("Synthetic replacement shipment cancelled")
             rows.append({
-                "Timestamp (UTC)": log.timestamp, "Action": log.action, "Order": log.order_id,
-                "Status": result, "Operation": correlation, "Details": " · ".join(fields),
+                "Timestamp (UTC)": log.timestamp, "Action": ACTION_LABELS[log.action], "Order": log.order_id,
+                "Status": result, "Details": " · ".join(fields), "Seeded": seeded,
             })
-            if len(rows) == 100:
+            if len(rows) == 250:
                 break
         return rows

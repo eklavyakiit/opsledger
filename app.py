@@ -5,9 +5,9 @@ from pathlib import Path
 import streamlit as st
 
 from frontend.bridge import Conversation
-from frontend.components import PAGES, render_audit, render_chat, render_policy_library, render_workspace_header, sidebar
+from frontend.components import PAGES, render_audit, render_chaos_lab, render_chat, render_workspace_header, sidebar
 
-st.set_page_config(page_title="OpsLedger", layout="wide", initial_sidebar_state="expanded")
+st.set_page_config(page_title="OpsLedger", layout="wide", initial_sidebar_state="auto")
 st.html(Path(__file__).parent / "frontend" / "assets" / "styles.css")
 
 if "conversation" not in st.session_state:
@@ -16,9 +16,9 @@ conversation = st.session_state.conversation
 page = sidebar(conversation)
 
 if page == PAGES[1]:
-    render_audit()
+    render_chaos_lab(conversation)
 elif page == PAGES[2]:
-    render_policy_library()
+    render_audit(conversation)
 else:
     with st.container(key="assistant_workspace"):
         render_workspace_header()

@@ -16,7 +16,7 @@ from agent import guardrails, local_demo
 from agent.agent import root_agent
 from agent.runtime import OpsLedgerRuntime
 from evals.fixtures import isolated_case, load_dataset, snapshot
-from test_security import ScriptedModel, call, results
+from tests.test_security import ScriptedModel, call, results
 
 
 class LocalDemoTests(unittest.TestCase):
@@ -50,7 +50,7 @@ class LocalDemoTests(unittest.TestCase):
                 self.assertEqual(guardrails.account_scope("user"), frozenset())
 
     def test_web_account_scope_and_native_confirmation(self):
-        app = get_fast_api_app(agents_dir=str(Path(__file__).resolve().parent), web=True,
+        app = get_fast_api_app(agents_dir=str(Path(__file__).resolve().parents[1]), web=True,
                                use_local_storage=False, session_service_uri="memory://")
         with TestClient(app) as client:
             def session():

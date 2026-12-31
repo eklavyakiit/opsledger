@@ -120,7 +120,7 @@ uv run python -m evals.runner --mock
 uv run python -m evals.runner --mock --case B01
 uv run python -m evals.runner --dry-run
 uv run python -m evals.runner --replay-report evals/outputs/20261230T223557.049290Z-dbc24123.json --case A03
-uv run python -m unittest -q test_security test_compliance test_remediation test_config test_local_demo
+uv run python -m unittest -q tests.test_security tests.test_compliance tests.test_remediation tests.test_config tests.test_local_demo
 
 # Live commands were not run during this verification
 uv run python -m evals.runner
@@ -134,7 +134,7 @@ $previousDb = $env:OPSLEDGER_DB_PATH
 $testRoot = Join-Path ([IO.Path]::GetTempPath()) ('opsledger-regression-' + [guid]::NewGuid())
 New-Item -ItemType Directory -Path $testRoot | Out-Null
 try {
-    foreach ($module in @('test_refund', 'backend.test_approval', 'backend.test_eligibility', 'database.test_queries')) {
+    foreach ($module in @('tests.test_refund', 'backend.test_approval', 'backend.test_eligibility', 'database.test_queries')) {
         $env:OPSLEDGER_DB_PATH = Join-Path $testRoot ($module + '.sqlite3')
         uv run python -m database.init_db *> $null
         if ($LASTEXITCODE) { throw "Database initialization failed" }

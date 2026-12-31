@@ -1,6 +1,7 @@
 ﻿"""Programmatic ADK entry point for a future authenticated application."""
 
 import asyncio
+import json
 import logging
 from collections.abc import AsyncIterator, Collection
 from contextlib import aclosing
@@ -18,12 +19,13 @@ from .agent import root_agent
 from .guardrails import MAX_MODELS, MAX_SECONDS, actor_scope, chaos_enabled
 from .refund_tool import CONFIRMATION_NAME, current_refund_confirmation
 from .tools import filter_order_notes
+from backend.chaos import FIXED_CHAOS
 from backend.eligibility import check_refund_eligibility
 from backend.read_access import authorized_read
 from backend.money import configured_money, display_amounts
 from database.db import SessionLocal
 from database.demo import DEMO_NOTES, DEMO_SCENARIOS, demo_accounts
-from database.models import ChaosOperation, DemoReplacementShipment, Refund, RefundOperation
+from database.models import AuditLog, ChaosOperation, DemoReplacementShipment, Refund, RefundOperation
 from database.queries import get_order_details, get_order_history, get_refund_details
 
 logger = logging.getLogger(__name__)
@@ -61,7 +63,10 @@ class OpsLedgerRuntime:
     ) -> AsyncIterator[Event]:
         session = await self.session(actor_id, session_id)
         scope = actor_scope.set((actor_id, self._accounts(accounts)))
-        chaos = chaos_enabled.set(bool(self.synthetic_accounts and session.state.get("opsledger_chaos")))
+        selected = session.state.get("opsledger_chaos_scenario")
+        chaos = chaos_enabled.set(
+            (selected or True) if self.synthetic_accounts and session.state.get("opsledger_chaos") else False
+        )
         try:
             async with asyncio.timeout(MAX_SECONDS), aclosing(self.runner.run_async(
                 user_id=actor_id, session_id=session_id, new_message=message,
@@ -77,13 +82,20 @@ class OpsLedgerRuntime:
         scope = frozenset(accounts)
         return scope & self.synthetic_accounts if self.synthetic_accounts else scope
 
-    async def set_chaos_mode(self, actor_id: str, session_id: str, enabled: bool) -> bool:
+    async def set_chaos_mode(
+        self, actor_id: str, session_id: str, enabled: bool, *, scenario: str | None = None,
+    ) -> bool:
         """Set the demo mode for one authenticated session and future operations."""
         if not self.synthetic_accounts or type(enabled) is not bool:
             raise ValueError("Chaos Mode requires a verified synthetic demo")
+        if scenario is not None and scenario not in FIXED_CHAOS.values():
+            raise ValueError("Unknown synthetic failure scenario")
         session = await self.session(actor_id, session_id)
         await self.sessions.append_event(session, Event(
-            author=root_agent.name, actions=EventActions(state_delta={"opsledger_chaos": enabled}),
+            author=root_agent.name, actions=EventActions(state_delta={
+                "opsledger_chaos": enabled,
+                "opsledger_chaos_scenario": scenario if enabled else None,
+            }),
         ))
         return enabled
 
@@ -131,11 +143,18 @@ class OpsLedgerRuntime:
                     committed = db.scalar(select(Refund.refund_id).where(
                         Refund.idempotency_key == operation.operation_id, Refund.status == "success",
                     )) is not None
+                    events = self._chaos_events(db, operation)
+                    status = record.refund_status
+                    if committed:
+                        status = "success"
+                    elif any(event["action"] == "refund_escalated" for event in events):
+                        status = "escalated"
                     chaos = {
                         "scenario": record.scenario,
                         "replacement_shipment_status": shipment.status if shipment else None,
-                        "refund_status": "success" if committed else record.refund_status,
+                        "refund_status": status,
                         "failed_attempts": record.failed_attempts,
+                        "events": events,
                     }
             return jsonable_encoder({
                 "order": order, "refunds": refunds, "eligibility": decision.model_dump(mode="json"),
@@ -146,6 +165,31 @@ class OpsLedgerRuntime:
                 ) if self.synthetic_accounts else None,
                 "chaos": chaos,
             })
+
+    @staticmethod
+    def _chaos_events(db, operation: RefundOperation) -> list[dict]:
+        actions = (
+            "refund_execution_attempt", "chaos_refund_unavailable",
+            "chaos_shipment_cancelled_refund_timed_out", "refund_attempt_interrupted",
+            "refund_retry_exhausted", "refund_execution_finished", "refund_escalated",
+        )
+        rows = db.scalars(select(AuditLog).where(
+            AuditLog.order_id == operation.order_id, AuditLog.action.in_(actions),
+        ).order_by(AuditLog.log_id))
+        events = []
+        for row in rows:
+            try:
+                details = json.loads(row.details or "{}")
+            except (ValueError, TypeError):
+                continue
+            if (not isinstance(details, dict) or details.get("operation_id") != operation.operation_id
+                    or details.get("session_id") != operation.session_id):
+                continue
+            events.append({
+                "action": row.action,
+                **{key: details[key] for key in ("attempt", "http_status") if type(details.get(key)) is int},
+            })
+        return events
 
     @staticmethod
     def confirmation_requests(event: Event) -> list[dict]:
