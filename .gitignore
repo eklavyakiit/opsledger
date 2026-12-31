@@ -1,17 +1,30 @@
 # Environment & Secrets
 .env
 .env.*
-!.env.example
+!/.env.example
+.envrc
+/.streamlit/secrets.toml
+credentials.json
+service-account*.json
+service_account*.json
 *.pem
 *.key
+*.p12
+*.pfx
 
 # Databases & WAL/Journal files (catches root AND subfolders)
 *.db
+*.sqlite
+*.sqlite3
 *.db-journal
 *.db-wal
 *.db-shm
-*.sqlite
-*.sqlite3
+*.sqlite-journal
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite3-journal
+*.sqlite3-wal
+*.sqlite3-shm
 
 # Python & Virtual Environments
 .venv/
@@ -22,12 +35,17 @@ __pycache__/
 .pytest_cache/
 .ruff_cache/
 .mypy_cache/
+.coverage
+.coverage.*
+htmlcov/
 
-# Logs & Eval Outputs (prevents accidentally committing sensitive prompts/traces)
+# Local ADK sessions, logs, and generated evaluation reports
+.adk/
 *.log
 logs/
-evals/outputs/
-evals/*.json
+/evals/outputs/
+/evals/*.json
+!/evals/test_cases.json
 
 # Local Vector Stores / Knowledge Base Caches (if added later)
 qdrant_storage/
