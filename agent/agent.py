@@ -4,15 +4,21 @@ from .config import get_model, validate_credentials
 from .guardrails import after_agent, after_model, after_tool, before_agent, before_model, before_tool
 from .instructions import AGENT_INSTRUCTIONS
 from .tools import operational_tools
+from execution_trace import trace_for_session
 
 
 configured_model = get_model()
 
 
 def before_configured_model(callback_context, llm_request):
+    trace = trace_for_session(callback_context.session)
+    if trace is not None:
+        trace.model_boundary()
     response = before_model(callback_context, llm_request)
     if response is None and root_agent.model is configured_model:
         validate_credentials()
+    if response is None and trace is not None:
+        trace.model_started(llm_request.model or root_agent.canonical_model.model)
     return response
 
 

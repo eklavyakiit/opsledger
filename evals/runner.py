@@ -26,6 +26,7 @@ from agent.runtime import OpsLedgerRuntime
 from backend import refund_workflow as workflow
 from backend.refund_service import execute_refund_operation
 from knowledge_base.retriever import load_policies
+from ticket_metrics import TOKEN_FIELDS
 
 from .checks import checked, citation_check, grade, money_and_citations, money_label_check, response_checks
 from .fixtures import FINANCIAL_TABLES, isolated_case, load_dataset, snapshot
@@ -42,8 +43,6 @@ CREDENTIAL_TEXT = re.compile(
     r"\b\d+\.\d+\.[A-Za-z0-9_-]{30,}\b|\b[0-9a-fA-F]{64}\b",
     re.I,
 )
-TOKEN_FIELDS = ("prompt_token_count", "candidates_token_count", "total_token_count",
-                "cached_content_token_count", "thoughts_token_count")
 
 
 def provider_classification(code, detail="", error_type=""):

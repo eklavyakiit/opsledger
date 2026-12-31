@@ -444,10 +444,43 @@ Open `http://127.0.0.1:8501`.
 3. In **Chaos Lab**, enable fault injection and select a scenario. Copy the prompt for the eligible fixture and submit it in **Assistant**. After approval, return to **Chaos Lab** for recorded attempts and outcomes, or open **Audit Trail** for session activity and synthetic seed events. Changing or resetting the fault affects new quotes. Existing quotes retain their original configuration.
 4. Open **Policy Library** from the sidebar to search and inspect the source documents. Use **New Session** to clear the conversation and return to **Assistant** with fault injection disabled.
 
-Run the offline frontend checks with a scripted model, real ADK confirmations and temporary SQLite databases.
+### Execution Trace
+
+Expand **Execution Trace** below an Assistant reply. The timeline shows tool starts, returned statuses, policy retrieval, and refund recovery in the order observed. Select an event, then expand **Event JSON** for its redacted details. A tool completion links back to its start. Parallel calls can interleave.
+
+- **Policy retrieval** shows the chunks accepted by the policy tool, with document, section, lexical score, and citation. Quarantined chunks are reported without their text. Deterministic refund eligibility citations have no retrieval score.
+- **Refund recovery** shows observed execution attempts, simulated HTTP failures, scheduled and measured backoff, shipment compensation, and escalation. Human confirmation appears on the approval or rejection turn.
+- **Timing** uses a monotonic clock. Tool duration runs from ADK's before-tool callback to its result or error callback, including time spent waiting for retries. A dash in the duration column means no duration was measured for that event. The trace omits model requests, reasoning, and system instructions.
+- **Scope and retention** use one generated support ticket per browser conversation, its ADK session, and a turn number. Trace data is redacted before storage and kept in memory for the latest 30 turns, with up to 200 events per turn and bounded JSON previews. **New Session** clears the conversation and its traces. The persistent Audit Trail is separate.
+
+To verify in the UI, configure Gemini and start Streamlit using the local instructions above. The chat prompts below call the configured Gemini provider.
+
+1. In **Assistant**, ask “What is the restocking fee for a defective product?” Open the reply's **Execution Trace**, select **Policy retrieval**, and inspect the chunk, score, and citation. Select **Tool started** for arguments and **Tool finished** for duration and results.
+2. In **Chaos Lab**, enable fault injection and select **Temporary service outage**. If order #7 is eligible, send the shown refund prompt in **Assistant**. Open the quote's trace to find the confirmation request. Select **Approve Refund**, then open the new reply's trace. Look for HTTP 503, the measured backoff, and the next attempt or escalation within the configured retry budget.
+3. Repeat with **Replacement shipment cancellation** for eligible order #29. After approval, check the reply's trace for the synthetic replacement cancellation, HTTP 504, and reconciliation and escalation. Use a disposable seed because refunds and compensation affect later eligibility.
+4. Select **New Session** or open the app in a separate browser session. The previous ticket's trace should be absent.
+
+#### Performance Metrics
+
+Open **Performance Metrics** in Assistant for p50 and p95 active latency, the number of sampled tickets, and token and cost details for a selected ticket. Expand **Ticket metrics** within an **Execution Trace** for the totals associated with that ticket.
+
+- **Latency** uses the trace's monotonic runtime measurement for each turn, from ADK dispatch through the response stream closing. A ticket is one conversation, including follow-up and approval turns. Its active latency is the sum of those turns and includes tool execution and retry backoff. Completed approval waits are measured separately from when the approval control becomes available to when the user submits a decision. Pending or superseded confirmations have no completed wait. Percentiles use linear interpolation over ticket latencies in the current browser session. Tickets enter the sample after a measured turn, including failed turns, and their totals update as work continues.
+- **Tokens** come from ADK's provider response metadata. Input is the provider's prompt count, output is the candidate count, and total is the provider's reported total. Cached input is a subset of prompt tokens. Thinking is shown separately from candidate output. The collector keeps one usage snapshot per model call, so cumulative streaming updates and duplicate final responses are never added together. Unreported counts stay unavailable. A count with partial coverage shows how many calls reported it.
+- **Estimated cost** uses paid rates for observed usage. The default standard Gemini Developer API rates for `gemini-3.5-flash-lite` are USD $0.30 input, $2.50 output including thinking, and $0.03 cached input per million tokens. The calculation charges the uncached prompt and any reported tool-use prompt tokens at the input rate, cached prompt tokens at the cache rate, and candidate plus thinking tokens at the output rate. When optional cached or thinking counts are absent, the estimate prices the reported components and applies the standard rate to unclassified prompt tokens. Failed or incomplete calls, missing input or output counts, unknown models, and unpriced cache usage may leave a ticket partially priced. API charges can differ due to free-tier allowances, storage, add-ons, and pricing tiers. [Official Gemini API pricing](https://aistudio.google.com/docs/pricing#gemini-3.5-flash-lite) · [Gemini usage metadata](https://aistudio.google.com/api-reference/generate-content)
+- **Scope** is the current browser session. **New Session** starts a fresh conversation and ticket while retaining aggregate metrics in that browser session. Other browsers start with empty histories. A reload that creates a new Streamlit session or a process restart clears the history. Historical evaluation reports remain separate.
+
+Override prices with the optional `OPSLEDGER_MODEL_PRICES` environment variable. Keys are model IDs and each entry contains USD per million tokens. A price entry for the selected model is required when running on Vertex AI because the defaults cover the Gemini Developer API.
+
+```json
+{"gemini-3.5-flash-lite":{"input":"0.30","output":"2.50","cached_input":"0.03"}}
+```
+
+To verify interactively, open **Performance Metrics** before sending a message and confirm that the sample size is zero. Send a live policy question, check the displayed ticket totals against **Execution Trace → Ticket metrics**, and send a follow-up to see totals increase while the sample size stays at one. Pause before approving an eligible refund and check that **Approval wait** increases separately from **Active processing**. Select **New Session**, send another question, and verify that the sample size becomes two. Open a separate private browser window to confirm that it starts with an empty history.
+
+Run the offline telemetry and frontend checks with a scripted model, real ADK confirmations and temporary SQLite databases.
 
 ```powershell
-uv run --locked python -m unittest -q tests.test_frontend
+uv run --locked python -m unittest -q tests.test_ticket_metrics tests.test_execution_trace tests.test_frontend
 ```
 
 ### 10.2 Native ADK Web demo

@@ -7,6 +7,7 @@ from collections.abc import AsyncIterator, Collection
 from contextlib import aclosing
 
 from google.adk.agents.run_config import RunConfig
+from google.adk.apps import App
 from google.adk.events import Event
 from google.adk.events.event_actions import EventActions
 from google.adk.runners import Runner
@@ -19,6 +20,7 @@ from .agent import root_agent
 from .guardrails import MAX_MODELS, MAX_SECONDS, actor_scope, chaos_enabled
 from .refund_tool import CONFIRMATION_NAME, current_refund_confirmation
 from .tools import filter_order_notes
+from .trace_plugin import ExecutionTracePlugin
 from backend.chaos import FIXED_CHAOS
 from backend.eligibility import check_refund_eligibility
 from backend.read_access import authorized_read
@@ -27,6 +29,7 @@ from database.db import SessionLocal
 from database.demo import DEMO_NOTES, DEMO_SCENARIOS, demo_accounts
 from database.models import AuditLog, ChaosOperation, DemoReplacementShipment, Refund, RefundOperation
 from database.queries import get_order_details, get_order_history, get_refund_details
+from execution_trace import TurnTrace, record_trace, trace_scope
 
 logger = logging.getLogger(__name__)
 
@@ -42,7 +45,8 @@ class OpsLedgerRuntime:
                 self.synthetic_accounts = demo_accounts(db, local_only=False)
         self.app_name = "opsledger"
         self.runner = Runner(
-            app_name=self.app_name, agent=root_agent, session_service=self.sessions,
+            app=App(name=self.app_name, root_agent=root_agent, plugins=[ExecutionTracePlugin()]),
+            session_service=self.sessions,
         )
 
     async def session(self, actor_id: str, session_id: str | None = None) -> Session:
@@ -60,6 +64,7 @@ class OpsLedgerRuntime:
 
     async def _events(
         self, actor_id: str, accounts: Collection[int], session_id: str, message: types.Content,
+        trace: TurnTrace | None = None, *, human_decision: bool | None = None,
     ) -> AsyncIterator[Event]:
         session = await self.session(actor_id, session_id)
         scope = actor_scope.set((actor_id, self._accounts(accounts)))
@@ -68,12 +73,29 @@ class OpsLedgerRuntime:
             (selected or True) if self.synthetic_accounts and session.state.get("opsledger_chaos") else False
         )
         try:
-            async with asyncio.timeout(MAX_SECONDS), aclosing(self.runner.run_async(
-                user_id=actor_id, session_id=session_id, new_message=message,
-                run_config=RunConfig(max_llm_calls=MAX_MODELS),
-            )) as events:
-                async for event in events:
-                    yield event
+            with trace.capture(actor_id, session_id) if trace is not None else trace_scope():
+                if trace is not None and human_decision is not None:
+                    record_trace("human_confirmation", status="approved" if human_decision else "rejected")
+                try:
+                    async with asyncio.timeout(MAX_SECONDS), aclosing(self.runner.run_async(
+                        user_id=actor_id, session_id=session_id, new_message=message,
+                        run_config=RunConfig(max_llm_calls=MAX_MODELS),
+                    )) as events:
+                        async for event in events:
+                            if trace is not None:
+                                if event.error_code or event.interrupted:
+                                    trace.failed = True
+                                for response in event.get_function_responses():
+                                    trace.observe_error_response(response.id, response.name, response.response)
+                                for _ in self.confirmation_requests(event):
+                                    record_trace("confirmation_requested", status="pending")
+                            with trace_scope():
+                                yield event
+                except (Exception, asyncio.CancelledError) as error:
+                    if trace is not None:
+                        trace.failed = True
+                    record_trace("turn_interrupted", status="interrupted", error_type=type(error).__name__)
+                    raise
         finally:
             chaos_enabled.reset(chaos)
             actor_scope.reset(scope)
@@ -204,18 +226,19 @@ class OpsLedgerRuntime:
 
     async def message(
         self, actor_id: str, accounts: Collection[int], session_id: str, message: str,
+        *, trace: TurnTrace | None = None,
     ) -> AsyncIterator[Event]:
         await self.session(actor_id, session_id)
         if not isinstance(message, str) or not message.strip():
             raise ValueError("A text message is required")
         content = types.Content(role="user", parts=[types.Part(text=message)])
-        async with aclosing(self._events(actor_id, accounts, session_id, content)) as events:
+        async with aclosing(self._events(actor_id, accounts, session_id, content, trace)) as events:
             async for event in events:
                 yield event
 
     async def confirm(
         self, actor_id: str, accounts: Collection[int], session_id: str,
-        confirmation_id: str, approved: bool,
+        confirmation_id: str, approved: bool, *, trace: TurnTrace | None = None,
     ) -> AsyncIterator[Event]:
         session = await self.session(actor_id, session_id)
         if type(approved) is not bool or not confirmation_id:
@@ -229,6 +252,8 @@ class OpsLedgerRuntime:
                 id=confirmation_id, name=CONFIRMATION_NAME, response={"confirmed": approved},
             )
         )])
-        async with aclosing(self._events(actor_id, accounts, session_id, content)) as events:
+        async with aclosing(self._events(
+            actor_id, accounts, session_id, content, trace, human_decision=approved,
+        )) as events:
             async for event in events:
                 yield event

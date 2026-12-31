@@ -11,6 +11,7 @@ from database.demo import DEMO_NOTES, DEMO_SCENARIOS
 
 from .bridge import error_message, get_model, provider, safe_text
 from .read_views import ACTION_LABELS, audit_rows, policy_documents, policy_evidence, reference_orders
+from .trace_view import render_execution_trace
 
 PAGES = ("Assistant", "Chaos Lab", "Audit Trail")
 LOOKUP_DETAILS = {"lookup_order", "lookup_shipment", "lookup_refund", "lookup_order_history"}
@@ -34,7 +35,7 @@ def sidebar(conversation):
         if st.button("New Session", width="stretch"):
             from .bridge import Conversation
 
-            st.session_state.conversation = Conversation()
+            st.session_state.conversation = Conversation(ticket_history=conversation.ticket_history)
             st.session_state.pop("workspace", None)
             st.rerun()
         policies = st.button("Policy Library", width="stretch")
@@ -166,6 +167,7 @@ def render_chat(conversation):
                 st.error(turn["error"])
             elif not turn["text"] and not turn["results"]:
                 st.info("The assistant returned no displayable response.")
+            render_execution_trace(turn.get("trace"), turn.get("turn_number"), conversation.ticket_metrics)
     if conversation.pending:
         render_approval(conversation, evidence)
 

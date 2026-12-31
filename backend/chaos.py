@@ -10,6 +10,7 @@ from database.db import SessionLocal
 from database.demo import DEMO_SCENARIOS
 from database.models import Approval, AuditLog, ChaosOperation, DemoReplacementShipment, Order, RefundOperation
 from backend.eligibility import check_refund_eligibility
+from execution_trace import record_trace
 
 FIXED_CHAOS = {
     DEMO_SCENARIOS["temporary_503"]: "chaos_503",
@@ -83,4 +84,7 @@ def chaos_checkpoint(
             "replacement_shipment_status": shipment_status,
             "refund_status": chaos.refund_status,
         })))
-        return {"http_status": int(status), "replacement_shipment_status": shipment_status}
+    if shipment_status == "cancelled":
+        record_trace("compensation", status="completed", order_id=order_id,
+                     action="synthetic_replacement_shipment_cancelled")
+    return {"http_status": int(status), "replacement_shipment_status": shipment_status}

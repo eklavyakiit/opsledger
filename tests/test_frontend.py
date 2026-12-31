@@ -18,6 +18,7 @@ from database.demo import DEMO_SCENARIOS
 from database.models import Approval, ChaosOperation, DemoReplacementShipment, Refund, Shipment
 from database.seed import seed_database
 from frontend.read_views import reference_orders
+from knowledge_base.retriever import retrieve_policy
 from tests.test_security import ScriptedModel, call
 
 APP_PATH = Path(__file__).resolve().parents[1] / "app.py"
@@ -84,6 +85,77 @@ class FrontendTests(unittest.TestCase):
         self.assertEqual(reply.expander[0].label, "Lookup details")
         self.assertIn("**Order details**", [item.value for item in reply.expander[0].markdown])
 
+    def test_execution_trace_uses_real_retrieval_and_tracks_blocked_tool(self):
+        query = "defective restocking fee"
+        self.send("What is the fee for order 22?", call("search_policy", query=query),
+                  call("lookup_order", order_id=7))
+        conversation = self.app.session_state.conversation
+        trace = conversation.turns[-1]["trace"]
+        self.assertEqual((trace.ticket_id, trace.session_id, trace.turn_number),
+                         (conversation.ticket_id, conversation.session_id, 1))
+        self.assertTrue(any(expander.label == "Execution Trace" for expander in self.app.chat_message[1].expander))
+        retrieval = next(event for event in trace.events if event["kind"] == "policy_retrieval")
+        self.assertEqual(retrieval["details"]["chunks"], retrieve_policy(query))
+        start = trace.events[retrieval["tool_step"] - 1]
+        self.assertEqual(start["details"]["arguments"], {"query": query})
+        finished = [event for event in trace.events if event["kind"] == "tool_finished"]
+        self.assertEqual([event["status"] for event in finished], ["success", "blocked"])
+        self.assertEqual(finished[0]["details"]["result"]["data"], retrieval["details"]["chunks"])
+        self.assertTrue(all(event["duration_ms"] > 0 for event in finished))
+        self.assertLess(start["sequence"], retrieval["sequence"])
+        self.assertLess(retrieval["sequence"], finished[0]["sequence"])
+
+    def test_execution_trace_tool_exception_omits_raw_error(self):
+        with patch("agent.tools.retrieve_policy", side_effect=RuntimeError("private error with credentials")):
+            self.send("What is the return policy?", call("search_policy", query="returns"))
+        trace = self.app.session_state.conversation.turns[-1]["trace"]
+        failed = next(event for event in trace.events if event["kind"] == "tool_finished")
+        self.assertEqual(failed["status"], "error")
+        self.assertEqual(failed["details"]["error_type"], "RuntimeError")
+        self.assertIsNone(failed["details"]["result"])
+        self.assertNotIn("private error with credentials", str(trace.events))
+
+    def test_execution_trace_records_adk_error_response_for_unknown_tool(self):
+        self.send("What is the return policy?", call("unknown_tool", query="returns"))
+        trace = self.app.session_state.conversation.turns[-1]["trace"]
+        error = next(event for event in trace.events if event["kind"] == "tool_error_response")
+        self.assertEqual(error["status"], "error")
+        self.assertEqual(error["details"]["tool"], "unknown_tool")
+        self.assertTrue(error["details"]["result"])
+        self.assertEqual(trace.events[error["tool_step"] - 1]["details"]["arguments"], {"query": "returns"})
+
+    def test_performance_metrics_accumulate_across_calls_and_reruns(self):
+        original = ScriptedModel.generate_content_async
+
+        async def model_with_usage(model, request, stream=False):
+            async for response in original(model, request, stream):
+                yield response.model_copy(update={"usage_metadata": types.GenerateContentResponseUsageMetadata(
+                    prompt_token_count=100, candidates_token_count=10, thoughts_token_count=5,
+                    cached_content_token_count=20, total_token_count=115,
+                )})
+
+        self.model.model = "gemini-3.5-flash-lite"
+        with patch.object(ScriptedModel, "generate_content_async", model_with_usage):
+            self.send("What is the returns policy?", call("search_policy", query="returns"))
+            self.send("Can you summarize that?")
+        conversation = self.app.session_state.conversation
+        ticket = conversation.ticket_metrics
+        self.assertEqual(ticket.turn_count, 2)
+        self.assertEqual(ticket.calls, 3)
+        self.assertEqual(ticket.tokens["total_token_count"], 345)
+        self.assertEqual(ticket.priced_calls, 3)
+        self.assertGreater(ticket.active_ms, 0)
+        self.assertIsNone(ticket.approval_wait_ms)
+        self.app.run()
+        self.assertEqual(ticket.calls, 3)
+        self.assertTrue(any(panel.label == "Performance Metrics" for panel in self.app.expander))
+        self.button("New Session").click().run()
+        new = self.app.session_state.conversation
+        self.assertEqual(list(new.ticket_history), [ticket.ticket_id])
+        self.assertEqual(new.ticket_metrics.turn_count, 0)
+        other = AppTest.from_file(str(APP_PATH), default_timeout=20).run()
+        self.assertEqual(other.session_state.conversation.ticket_history, {})
+
     def test_read_views_and_configuration_error(self):
         self.assert_text("Start an investigation")
         self.assertEqual(self.app.radio(key="workspace").options, ["Assistant", "Chaos Lab", "Audit Trail"])
@@ -126,9 +198,33 @@ class FrontendTests(unittest.TestCase):
         count = len(self.model._requests)
         self.app.run()
         self.assertEqual(len(self.model._requests), count)
-        self.button("Approve Refund").click().run()
+        with patch("backend.refund_workflow.RETRY_DELAY", 0.02):
+            self.button("Approve Refund").click().run()
         self.assertFalse(self.app.exception)
         self.assert_text("Refund completed")
+        trace = conversation.turns[-1]["trace"]
+        prior_trace = conversation.turns[-2]["trace"]
+        self.assertEqual(trace.ticket_id, prior_trace.ticket_id)
+        self.assertGreater(trace.turn_number, prior_trace.turn_number)
+        self.assertEqual(trace.events[0]["kind"], "human_confirmation")
+        self.assertGreater(conversation.ticket_metrics.approval_wait_ms, 0)
+        self.assertAlmostEqual(
+            conversation.ticket_metrics.active_ms,
+            sum(turn["trace"].duration_ms for turn in conversation.turns),
+        )
+        self.assertFalse(any(event["kind"] == "chaos_failure" for event in prior_trace.events))
+        recovery = [event for event in trace.events if event["kind"] in {
+            "refund_execution_attempt", "chaos_failure", "refund_backoff", "refund_execution_finished",
+        }]
+        self.assertEqual([event["kind"] for event in recovery], [
+            "refund_execution_attempt", "chaos_failure", "refund_backoff",
+            "refund_execution_attempt", "refund_execution_finished",
+        ])
+        self.assertEqual(recovery[1]["details"]["http_status"], 503)
+        self.assertEqual(recovery[2]["details"]["scheduled_ms"], 20)
+        self.assertGreater(recovery[2]["duration_ms"], 0)
+        self.assertTrue(all(event["tool_step"] == recovery[0]["tool_step"] for event in recovery))
+        self.assertIsNotNone(recovery[0]["tool_step"])
         self.assertIn(self.target, reference_orders()["refunded"])
         self.assertNotIn(self.target, reference_orders()["eligible"])
         conversation.decide(pending, True)
@@ -168,6 +264,11 @@ class FrontendTests(unittest.TestCase):
         self.navigate("Assistant")
         self.button("Approve Refund").click().run()
         self.assertFalse(self.app.exception)
+        trace = self.app.session_state.conversation.turns[-1]["trace"]
+        recovery = [event for event in trace.events if event["kind"] in {"compensation", "chaos_failure", "refund_escalated"}]
+        self.assertEqual([event["kind"] for event in recovery], ["compensation", "chaos_failure", "refund_escalated"])
+        self.assertEqual(recovery[1]["details"]["http_status"], 504)
+        self.assertFalse(recovery[2]["details"]["refund_committed"])
         self.navigate("Chaos Lab")
         self.assertEqual(self.app.warning[0].value, "Manual review required")
         observed = self.app.session_state.conversation.chaos_results[target]
@@ -176,6 +277,9 @@ class FrontendTests(unittest.TestCase):
         with SessionLocal() as db:
             self.assertIsNone(db.scalar(select(Refund).where(Refund.order_id == target)))
         other = AppTest.from_file(str(APP_PATH), default_timeout=20).run()
+        other_conversation = other.session_state.conversation
+        self.assertNotEqual(other_conversation.ticket_id, trace.ticket_id)
+        self.assertEqual(other_conversation.turns, [])
         other.radio(key="workspace").set_value("Chaos Lab").run()
         self.assertFalse(other.toggle(key="chaos_toggle").value)
         self.assertFalse(other.session_state.conversation.chaos_results)

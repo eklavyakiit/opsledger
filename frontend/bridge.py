@@ -4,12 +4,15 @@ import asyncio
 import logging
 import os
 from contextlib import aclosing
+from time import monotonic_ns
 from uuid import uuid4
 
 from google.genai.errors import APIError
 from sqlalchemy.exc import SQLAlchemyError
 
 from agent.config import get_model, validate_credentials
+from execution_trace import TurnTrace, elapsed_ms
+from ticket_metrics import TicketMetrics, model_prices
 
 logger = logging.getLogger(__name__)
 
@@ -17,6 +20,7 @@ RESULT_TOOLS = {
     "lookup_order", "lookup_shipment", "lookup_refund", "lookup_order_history",
     "check_eligibility", "request_refund", "search_policy", "get_active_order",
 }
+TRACE_TURN_LIMIT = 30
 
 
 def provider():
@@ -47,12 +51,17 @@ def error_message(error):
 
 
 class Conversation:
-    def __init__(self):
+    def __init__(self, *, ticket_history=None):
         self.actor = uuid4().hex
+        self.ticket_id = uuid4().hex
+        self.ticket_metrics = TicketMetrics(self.ticket_id)
+        self.ticket_history = {} if ticket_history is None else ticket_history
+        self._prices = model_prices(developer_api=provider() == "Gemini Developer API")
         self.session_id = None
         self.runtime = None
         self.turns = []
         self.pending = None
+        self._pending_since = None
         self.chaos = False
         self.chaos_scenario = None
         self.chaos_results = {}
@@ -74,12 +83,17 @@ class Conversation:
         if self.pending is None or self.pending["id"] != reference:
             return
         order_id = self.pending["confirmation"]["payload"]["order_id"]
+        wait_ms = elapsed_ms(self._pending_since) if self._pending_since is not None else None
         self.pending = None
-        self._run(decision=(reference, approved, order_id))
+        self._pending_since = None
+        self._run(decision=(reference, approved, order_id), approval_wait_ms=wait_ms)
 
-    def _run(self, *, message=None, decision=None):
-        turn = {"user": message, "text": [], "results": [], "error": None}
+    def _run(self, *, message=None, decision=None, approval_wait_ms=None):
+        turn = {"user": message, "text": [], "results": [], "error": None, "trace": None,
+                "turn_number": len(self.turns) + 1}
         self.turns.append(turn)
+        if len(self.turns) > TRACE_TURN_LIMIT:
+            self.turns[-TRACE_TURN_LIMIT - 1]["trace"] = None
         try:
             get_model()
         except ValueError:
@@ -89,20 +103,30 @@ class Conversation:
             asyncio.run(self._collect(turn, decision))
         except Exception as error:
             turn["error"] = error_message(error)
+        finally:
+            trace = turn["trace"]
+            if trace is not None and self.ticket_metrics.add_turn(
+                trace, self._prices, failed=bool(turn["error"]) or trace.failed,
+                approval_wait_ms=approval_wait_ms,
+            ):
+                self.ticket_history[self.ticket_id] = self.ticket_metrics
 
     async def _collect(self, turn, decision):
         from agent.agent import root_agent
         from agent.refund_tool import current_refund_confirmation
 
         scope = await self._connect()
+        trace = TurnTrace(actor_id=self.actor, session_id=self.session_id,
+                          ticket_id=self.ticket_id, turn_number=turn["turn_number"])
+        turn["trace"] = trace
         configuration = (bool(self.chaos and self.chaos_scenario), self.chaos_scenario if self.chaos else None)
         if configuration != self._applied_chaos:
             await self.runtime.set_chaos_mode(self.actor, self.session_id, configuration[0],
                                               scenario=configuration[1])
             self._applied_chaos = configuration
         stream = (
-            self.runtime.confirm(*scope, *decision[:2]) if decision is not None
-            else self.runtime.message(*scope, turn["user"])
+            self.runtime.confirm(*scope, *decision[:2], trace=trace) if decision is not None
+            else self.runtime.message(*scope, turn["user"], trace=trace)
         )
         candidates = {}
         if self.pending:
@@ -134,6 +158,10 @@ class Conversation:
             pending = candidates.get(current[0]) if current else None
             if pending and decision is not None and pending["id"] == decision[0]:
                 pending = None
+            if pending is None:
+                self._pending_since = None
+            elif self.pending is None or self.pending["id"] != pending["id"]:
+                self._pending_since = monotonic_ns()
             self.pending = pending
             if decision and decision[1]:
                 try:

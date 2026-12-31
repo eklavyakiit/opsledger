@@ -8,7 +8,7 @@ import sqlite3
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal
-from time import monotonic
+from time import monotonic, monotonic_ns
 from uuid import uuid4
 
 from sqlalchemy import select, text
@@ -21,6 +21,7 @@ from backend.money import money_metadata
 from backend.refund_service import execute_refund_operation
 from database.db import SessionLocal
 from database.models import Approval, AuditLog, Order, RefundOperation
+from execution_trace import elapsed_ms, record_trace
 
 logger = logging.getLogger(__name__)
 RETRY_LIMIT = max(0, min(5, int(os.getenv("OPSLEDGER_REFUND_RETRIES", "3"))))
@@ -70,6 +71,13 @@ def record_event(request: RefundRequest, action: str, **details) -> None:
                      action, request.session_id, request.order_id)
     logger.info("%s session=%s order=%s details=%s",
                 action, request.session_id, request.order_id, details)
+    if action != "refund_execution_attempt":
+        status = ("escalated" if action == "refund_escalated" else
+                  "failed" if action in {"refund_attempt_interrupted", "refund_preparation_failed",
+                                         "refund_retry_exhausted"} else None)
+        if type(details.get("success")) is bool:
+            status = "success" if details["success"] else "failed"
+        record_trace(action, order_id=request.order_id, status=status, **details)
 
 
 def invalidate_approval(request: RefundRequest, operation_id: str, reason: str) -> None:
@@ -229,7 +237,14 @@ async def backoff(attempt: int, deadline: float) -> bool:
     delay = RETRY_DELAY * 2 ** attempt
     if attempt >= RETRY_LIMIT or monotonic() + delay >= deadline:
         return False
-    await asyncio.sleep(delay)
+    started = monotonic_ns()
+    completed = False
+    try:
+        await asyncio.sleep(delay)
+        completed = True
+    finally:
+        record_trace("refund_backoff", status="completed" if completed else "interrupted",
+                     duration_ms=elapsed_ms(started), after_attempt=attempt + 1, scheduled_ms=delay * 1000)
     return True
 
 
@@ -280,10 +295,14 @@ async def run_workflow(
                                     operation_id=operation_id, attempt=attempt + 1)
             if monotonic() >= deadline:
                 break
+            record_trace("refund_execution_attempt", status="started",
+                         order_id=request.order_id, attempt=attempt + 1)
             failure = await asyncio.to_thread(
                 chaos_checkpoint, operation_id, request.order_id, **scope,
             )
             if failure is not None:
+                record_trace("chaos_failure", status="failed", order_id=request.order_id,
+                             attempt=attempt + 1, **failure)
                 if failure["replacement_shipment_status"] == "cancelled":
                     raise PartialShipmentTimeout
                 raise TransientFailure("HTTP 503")
@@ -311,6 +330,9 @@ async def run_workflow(
                 pass
             commit_message = ("No refund was committed." if refund_committed is False
                               else "Whether a refund was committed could not be verified.")
+            record_trace("refund_escalated", status="escalated", order_id=request.order_id,
+                         reason="partial_shipment_timeout", refund_committed=refund_committed,
+                         manual_review_required=True)
             return {
                 **outcome(request, "escalated",
                           "The synthetic replacement shipment was cancelled. The original shipment is unchanged. "

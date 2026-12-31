@@ -18,6 +18,7 @@ from database.queries import (
     get_shipment_status,
 )
 from knowledge_base.retriever import retrieve_policy
+from execution_trace import record_trace
 
 
 def filter_order_notes(result: dict) -> str | None:
@@ -107,6 +108,7 @@ def search_policy(query: str, tool_context: ToolContext) -> dict:
                                       for key in ("document", "section", "content"))), None)
         if category:
             security_event(tool_context, "policy_content_quarantined", category)
+            record_trace("policy_chunk_quarantined", status="blocked", category=category)
         else:
             clean_results.append(result)
     if not clean_results:
