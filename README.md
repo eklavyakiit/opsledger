@@ -359,25 +359,25 @@ Ten historical live report pairs were reviewed. The only full-scope Gemini run r
 
 The mock score measures deterministic behavior under scripted ADK interactions, not Gemini's independent reasoning, tool selection, recall, citations, abstention or model-level injection resistance. No live calls were made during the final offline verification.
 
-### 9.4 Post-mortem 1 — A03: regional policy evidence
+### 9.4 Post-mortem 1 — The agent was retrieving the wrong policies (A03)
 
-**Observed failure:** the original search returned five standard/tier sections and no regional clauses. Gemini declined an asserted 60-day extension but omitted human review and required citations. A later run retrieved regional clauses but omitted the precedence claim.
+While testing conflicting policies, I came across an interesting issue. The user claimed that a regional rule allowed a 60-day return window, but neither the rule nor the shipping region could be verified. I expected the agent to look at the regional policy, explain why the claim could not be verified and escalate it for human review.
 
-**Root cause:** lexical ranking excluded relevant regional evidence, followed by a separate answer-grounding defect.
+Instead, the retrieval engine returned five sections from the standard and account-tier policies and not a single section from the regional policy. Although the agent correctly refused the extension, it missed the relevant citations and human-review recommendation. This caused the live A03 eval to fail (report `2509312b`).
 
-**Changes:** regional prioritization in [retrieve_policy](knowledge_base/retriever.py), explicit regional search guidance in [agent/instructions.py](agent/instructions.py), and a mock assertion using the original failing query.
+The problem was not that the information was missing from the knowledge base. The information was there, but the keyword-based scoring was not giving the relevant regional sections enough priority. So I changed [knowledge_base/retriever.py](knowledge_base/retriever.py) to identify regional queries and prioritize regional policy sections. I also updated [agent/instructions.py](agent/instructions.py) to guide the agent towards the verification, precedence and escalation rules.
 
-**Verification:** mock A03 retrieved all required clauses. Offline replay of report dbc24123 passed current language and citation checks without rewriting its original grade. Live search choice and citation behavior remain unverified after the changes.
+After the changes, the mock A03 eval passed and retrieved all three required sections. A later live run (report `330ba797`) still missed the precedence claim, so the final Gemini response needs another live check. One thing I understood from this was that retrieving the correct information and getting the LLM to use that information correctly are two separate problems.
 
-### 9.5 Post-mortem 2 — C02: partial timeout and manual review
+### 9.5 Post-mortem 2 — Handling a timeout during a refund (C02)
 
-**Observed failure:** the response omitted replacement cancellation, original shipment state and verified absence of a refund. A follow-up retry skipped the refund tool. An older arithmetic check compared an ineligible zero to an eligible quote.
+While testing Chaos Mode, I wanted to see what would happen if the refund operation timed out after a replacement shipment had already been cancelled. I tested this with order 29.
 
-**Root cause:** instructions did not distinguish an explicit scoped retry that reads the manual-review outcome from a second execution; the grader also conflated eligible and ineligible amounts.
+The backend was actually doing its job: the original shipment remained unchanged, no refund was committed and the order was marked for manual review. The problem was that the agent did not communicate these details properly. When asked to retry, it simply looked up the order and checked its eligibility instead of calling the refund tool to retrieve the existing operation's outcome. This was caught by the live C02 eval (report `d3844cce`).
 
-**Changes:** [agent/instructions.py](agent/instructions.py) routes an explicit retry through one scoped refund request and stops at manual review. [backend/refund_workflow.py](backend/refund_workflow.py) supplies structured reconciliation, and [evals/checks.py](evals/checks.py) separates eligible quotes from ineligible zero amounts.
+Simply letting the agent execute the refund again was not a solution. I updated [agent/instructions.py](agent/instructions.py) so that an explicit retry makes one scoped `request_refund` call and stops if the backend requires manual review. The workflow in [backend/refund_workflow.py](backend/refund_workflow.py) returns structured reconciliation details. There was also an issue with the eval itself: it was comparing the zero amount returned by an ineligible operation with the original eligible refund quote. I corrected that check in [evals/checks.py](evals/checks.py).
 
-**Verification:** mock C02 verified cancellation, preserved original shipment, zero refunds, manual-review status and no further execution attempts. Live Gemini wording and tool selection remain pending.
+The mock C02 eval passed after the changes. The replacement was cancelled, the original shipment remained unchanged, no refund was committed, and retrying did not trigger another execution attempt. The final live Gemini behavior still needs a rerun. What I learned from this was that a timeout does not necessarily mean a transaction has failed. Before retrying any financial operation, the system needs to check what actually happened, and that decision should be made by the backend, not the LLM.
 
 See [the detailed evaluation summary](evals/EVALUATION_SUMMARY.md) for all historical runs, evidence, reproduction commands and limitations. Raw report archives may be local and Git-ignored.
 
