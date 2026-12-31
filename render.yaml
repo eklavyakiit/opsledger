@@ -19,3 +19,7 @@ services:
         value: gemini-3.5-flash-lite
       - key: GOOGLE_GENAI_USE_ENTERPRISE
         value: "0"
+      - key: OPSLEDGER_REFUND_CURRENCY
+        value: "XXX"
+      - key: OPSLEDGER_REFUND_SCALE
+        value: "0"

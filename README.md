@@ -510,7 +510,7 @@ The frontend is an unauthenticated synthetic demo. Local Streamlit binds to loop
 ### 11.1 Deploy on Render
 
 1. Publish the repository changes to a branch accessible to Render. In the Render Dashboard, select **New → Blueprint**, connect the repository, and select the branch containing the root `render.yaml`.
-2. Enter `GOOGLE_API_KEY` when prompted. Apply the Blueprint to create a single free Python Web Service. Render installs uv automatically because the repository root contains `uv.lock`. In the service's **Environment** settings, set `OPSLEDGER_REFUND_CURRENCY=XXX` and `OPSLEDGER_REFUND_SCALE=0` to enable synthetic refunds and Chaos Lab execution in stored units.
+2. Enter `GOOGLE_API_KEY` when prompted. Apply the Blueprint to create a single free Python Web Service. Render installs uv automatically because the repository root contains `uv.lock`. The Blueprint sets the refund currency and scale for the synthetic data.
 3. Open the service URL after deployment. In **Assistant**, expand **Demo references** to check for seeded orders, and open **Policy Library** from the sidebar to check the bundled policies. A live chat prompt uses the configured Gemini API key.
 
 Build command
@@ -535,7 +535,8 @@ At service startup, SQLite creates missing tables and loads the synthetic datase
 | `PYTHON_VERSION`, `UV_VERSION` | The Blueprint pins Python `3.13.9` and uv `0.13.10`. |
 | `PORT` | Supplied by Render. |
 | `OPSLEDGER_DB_PATH` | Optional. Defaults to `opsledger.db` in the service working directory. A custom path must have a writable parent directory. |
-| `OPSLEDGER_REFUND_CURRENCY`, `OPSLEDGER_REFUND_SCALE` | Required for refund quotes and either Chaos Lab scenario. Use `XXX` and `0` for the synthetic seed's exact stored units. |
+| `OPSLEDGER_REFUND_CURRENCY`, `OPSLEDGER_REFUND_SCALE` | Required for refund quotes and either Chaos Lab scenario. The Blueprint sets `XXX` and `0` for the synthetic seed's exact stored units. |
+| `OPSLEDGER_MODEL_PRICES` | Optional JSON override for estimated paid token rates. See Performance Metrics for the format. |
 
 Free services spin down after 15 minutes without inbound traffic. The next visit can take about a minute to start. Render's free filesystem is ephemeral and has no persistent disk. Spin-downs, restarts, and redeploys can discard SQLite changes, including refunds and audit records. The next startup seeds a fresh database if the file is gone. Chat and pending confirmation state are held in memory.
 
