@@ -1,0 +1,21 @@
+[server]
+address = "127.0.0.1"
+
+[browser]
+gatherUsageStats = false
+
+[theme]
+base = "light"
+primaryColor = "#8938AA"
+backgroundColor = "#FAF8FC"
+secondaryBackgroundColor = "#F5E7FA"
+textColor = "#1B1B1B"
+borderColor = "#E8E0EC"
+font = "sans serif"
+
+[theme.sidebar]
+backgroundColor = "#1B1B1B"
+secondaryBackgroundColor = "#39283F"
+textColor = "#F9F5FA"
+primaryColor = "#EAB6F6"
+borderColor = "#55445B"

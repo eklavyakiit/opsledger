@@ -1,0 +1,119 @@
+/* The workspace uses native controls and named Streamlit containers. */
+[data-testid="stAppViewContainer"] {
+    font-family: Inter, system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+
+[data-testid="stMainBlockContainer"] {
+    max-width: 72rem;
+    padding-top: 3rem;
+    padding-inline: clamp(1rem, 4vw, 3rem);
+}
+
+[data-testid="stMainBlockContainer"]:has(.st-key-assistant_workspace),
+[data-testid="stAppViewContainer"]:has(.st-key-assistant_workspace) [data-testid="stBottomBlockContainer"] {
+    max-width: 62rem;
+    padding-inline: clamp(1rem, 4vw, 3rem);
+}
+
+[data-testid="stHeader"] {
+    background: #faf8fc;
+}
+
+[data-testid="stSidebar"] [data-testid="stSidebarContent"] {
+    padding-top: 0.55rem;
+}
+
+.brand {
+    color: #fff;
+    font-size: 1.65rem;
+    font-weight: 720;
+    letter-spacing: -0.045em;
+}
+
+[data-testid="stSidebar"] [data-testid="stCaptionContainer"] {
+    color: #d0c2d3;
+}
+
+[data-testid="stSidebar"] label:has(input:checked) {
+    background: #39283f;
+    border-radius: 9px;
+}
+
+[data-testid="stSidebar"] [role="radiogroup"] label {
+    width: 100%;
+    padding: 0.5rem;
+}
+
+[data-testid="stAppViewContainer"] h1 {
+    font-size: 1.65rem;
+    letter-spacing: -0.035em;
+}
+
+[data-testid="stAppViewContainer"] h3 {
+    font-size: 1.05rem;
+    letter-spacing: -0.015em;
+}
+
+[data-testid="stChatMessage"], .st-key-demo_overview, .st-key-welcome {
+    background: #fff;
+    border: 1px solid #e8e0ec;
+    border-radius: 12px;
+}
+
+[data-testid="stChatMessage"]:has([data-testid="stChatMessageAvatarUser"]),
+.st-key-approval {
+    background: #f5e7fa;
+    border-color: #dfc3ea;
+    border-radius: 12px;
+}
+
+.st-key-demo_overview, .st-key-welcome, .st-key-approval {
+    padding: 1rem;
+}
+
+.st-key-demo_overview {
+    border-top: 3px solid #a94dc4;
+}
+
+.st-key-demo_overview [data-testid="stCaptionContainer"] {
+    color: #58515d;
+}
+
+[data-testid="stText"] {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    font: inherit;
+    font-size: 0.91rem;
+}
+
+[data-testid="stSidebar"] [data-testid="stText"] {
+    font-size: 0.77rem;
+}
+
+[data-testid="stButton"] button {
+    min-height: 2.3rem;
+    border-radius: 9px;
+}
+
+:is(button, input, textarea):focus-visible {
+    outline: 2px solid #a94dc4;
+    outline-offset: 2px;
+}
+
+@media (max-width: 800px) {
+    [data-testid="stMainBlockContainer"] {
+        padding-top: 2.5rem;
+    }
+}
+
+@media (max-width: 520px) {
+    .st-key-demo_overview [data-testid="stHorizontalBlock"] {
+        flex-wrap: wrap;
+        gap: 0.55rem;
+    }
+
+    .st-key-demo_overview [data-testid="stColumn"] {
+        min-width: min(100%, 9rem);
+        flex: 1 1 9rem;
+    }
+}

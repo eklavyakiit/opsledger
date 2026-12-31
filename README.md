@@ -8,12 +8,20 @@ OpsLedger combines document-grounded answers with transactional customer support
 
 The backend and native ADK Web demo have been verified against synthetic data. The deterministic evaluation suite passes 15/15 cases; live model evaluation results are reported separately below.
 
+To try the Streamlit frontend, see [Streamlit workspace](#101-streamlit-workspace).
+
 ## 1. System design
 
 ```mermaid
 flowchart TD
     U[User / support demo] --> UI[ADK Web or application client]
-    UI --> R[Trusted runtime and session scope]
+    U --> S[Streamlit workspace]
+    S --> B[Frontend bridge]
+    B --> R[Trusted runtime and session scope]
+    S --> V[Read-only demo, audit and policy views]
+    V --> DB[(SQLite)]
+    V --> P[Markdown knowledge base]
+    UI --> R
     R --> A[Google ADK agent / Gemini]
     A --> T[Typed tools and callbacks]
     T --> K[Policy retrieval]
@@ -41,7 +49,7 @@ The architecture separates four responsibilities: knowledge retrieval, operation
 | Persistence | SQLite, SQLAlchemy ORM, integer monetary values |
 | Business logic | Python eligibility, approval, refund and recovery services |
 | Orchestration | Google ADK, native Gemini, typed function tools and callbacks |
-| Interface | Local ADK Web and application runtime contract |
+| Interface | Streamlit workspace, local ADK Web and application runtime contract |
 | Verification | Isolated fixtures, live and mocked evaluations, regression tests |
 
 ## 2. Retrieval engine
@@ -400,7 +408,7 @@ Prerequisites: Python 3.13 or later, uv and a Gemini API key for live interactio
 git clone https://github.com/eklavyakiit/opsledger.git
 cd opsledger
 uv sync --locked
-Copy-Item .env.example .env
+if (-not (Test-Path .env)) { Copy-Item .env.example .env }
 ```
 
 Configure the local .env using the example:
@@ -419,7 +427,30 @@ uv run --locked python -m database.init_db
 uv run --locked python -m database.seed
 ```
 
-Start the scoped local ADK Web demo:
+### 10.1 Streamlit workspace
+
+Streamlit connects to the Google ADK runtime for multi-turn chat, order investigation, policy citations and native refund confirmations. The demo guide reflects current database eligibility, and the audit and policy views are read-only.
+
+For refunds, set `OPSLEDGER_REFUND_CURRENCY=XXX` and `OPSLEDGER_REFUND_SCALE=0` in `.env` to display exact synthetic stored units, or use the verified currency and scale for your seed. The app verifies the original synthetic seed. Initialize and seed a fresh empty database once using the commands above. Startup never reseeds existing data. If designated cases have aged out on the default local seed, follow the explicit date repair procedure in [REFUND_WORKFLOW.md](REFUND_WORKFLOW.md).
+
+```powershell
+uv run streamlit run app.py
+```
+
+Open `http://127.0.0.1:8501`.
+
+1. Review the **Demo references** on the assistant home screen. Select **Open demo guide** for the full order lists and copyable prompts. Submit a tracking or policy prompt in chat, then expand **Policy evidence** to see the source excerpts.
+2. Ask “I want a refund.” Give a currently eligible order ID from the guide when asked. Review the quote and select **Approve Refund** or **Reject** on the confirmation card.
+3. Start a new session, enable **Chaos Mode**, and copy a prompt from **Failure recovery** for an eligible fixture. After approval, review the recorded outcome and look for the matching events under **Audit Logs**.
+4. Open **Policy Library** to search and inspect the source documents. Use **New Session** to clear the conversation and disable Chaos Mode for the new session.
+
+Run the offline frontend checks with a scripted model, real ADK confirmations and temporary SQLite databases.
+
+```powershell
+uv run --locked python -m unittest -q test_frontend
+```
+
+### 10.2 Native ADK Web demo
 
 ```powershell
 uv run --no-sync python -m agent.local_demo --account-id 4 --currency XXX --scale 0
@@ -440,6 +471,8 @@ Eligibility changes with time and prior actions. Use disposable data for mutatio
 For fault simulation and the application runtime API, see [REFUND_WORKFLOW.md](REFUND_WORKFLOW.md).
 
 ## 11. Deployment architecture and operational boundaries
+
+The frontend is a loopback-only synthetic demo without user authentication. Browser sessions have independent conversation and approval controls. A reload or process restart can discard in-memory chat state, while the SQLite refund and audit history persists across sessions. Several browser sessions can change the same demo orders.
 
 OpsLedger exposes an application runtime for multi-turn chat, scoped account access, native approval controls, Chaos Mode and current order and refund inspection. The interface consumes structured backend outcomes rather than implementing financial rules itself.
 
